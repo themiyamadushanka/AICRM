@@ -8,7 +8,6 @@
     "skipLibCheck": true,
     "strict": true,
     "noImplicitAny": false,
-    "types": ["node", "vite/client"],
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
