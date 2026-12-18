@@ -111,21 +111,26 @@ export class Telegram implements Channel {
     })
     if (!buttons) return
     if (r.images.length) {
-      const form = new FormData()
-      form.set('chat_id', chat_id)
-      const group = r.images.length > 1
-      for (const [i, file] of r.images.entries())
-        form.set(
-          group ? 'file' + i : 'photo',
-          new Blob([new Uint8Array(await bytes(this.key, file))], { type: 'image/webp' }),
-          'image.webp',
-        )
-      if (group)
-        form.set(
-          'media',
-          JSON.stringify(r.images.map((_, i) => ({ type: 'photo', media: 'attach://file' + i }))),
-        )
-      await api(token, group ? 'sendMediaGroup' : 'sendPhoto', form)
+      try {
+        const form = new FormData()
+        form.set('chat_id', chat_id)
+        const group = r.images.length > 1
+        for (const [i, file] of r.images.entries())
+          form.set(
+            group ? 'file' + i : 'photo',
+            new Blob([new Uint8Array(await bytes(this.key, file))], { type: 'image/webp' }),
+            'image.webp',
+          )
+        if (group)
+          form.set(
+            'media',
+            JSON.stringify(r.images.map((_, i) => ({ type: 'photo', media: 'attach://file' + i }))),
+          )
+        await api(token, group ? 'sendMediaGroup' : 'sendPhoto', form)
+      } catch {
+        console.warn('Telegram media delivery failed')
+        r = { ...r, text: r.text.slice(0, 3800) + '\nI couldn’t send the photo just now.' }
+      }
     }
     const reply_markup = r.share
       ? {

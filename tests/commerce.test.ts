@@ -160,10 +160,13 @@ it('sets up storefront with actual image uploads and a private knowledge index',
   expect((await ok('store')).bot.token).toBeUndefined()
 })
 it('routes Telegram messages, switches images, compares, checks out and rejects replay', async () => {
-  expect((await send('hi')).text).toBe('Hi Ana!')
+  const hello = await send('hi')
+  expect(hello.text).toBe('Hi Ana!')
+  expect(hello.buttons).toEqual([])
   const red = await send('Show me red T-shirts'),
     black = await send('Show me the black version')
   expect(red.text).toContain('Red')
+  expect(red.buttons).toEqual([])
   expect(black.text).toContain('Black')
   expect(red.images[0]).toBeTruthy()
   expect(black.images[0]).not.toBe(red.images[0])
@@ -328,6 +331,27 @@ it('never interprets numeric UUID segments on an add button as quantity', async 
       s.cart_items = []
       const [r] = answer(s, t, 'Add to cart', 'add:' + v.id)
       expect(r.text).toContain('× 1')
+    },
+    false,
+  )
+})
+it('keeps ordinary replies conversational and resolves model placeholders from the shop', async () => {
+  const { answer } = await import('../server/ai/graph/index.js')
+  await store(
+    key,
+    (s) => {
+      const t = s.conversations.find((t) => t.channel === 'play')
+      const v = s.product_variants.find((v) => v.colour === 'Red')
+      const [chat] = answer(s, t, 'thanks', '', { intent: 'chat', answer: 'Happy to help!' })
+      expect(chat).toMatchObject({ text: 'Happy to help!', buttons: [] })
+      const [result] = answer(s, t, 'red shirt', '', {
+        intent: 'search',
+        picked: v.id,
+        answer: 'I’d suggest {item} for {price}.',
+      })
+      expect(result.text).toContain('I’d suggest Oversized T-shirt')
+      expect(result.text).toContain('LKR')
+      expect(result.buttons).toEqual([])
     },
     false,
   )

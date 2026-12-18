@@ -24,7 +24,12 @@ test('seller can create a category and product, browse, and reset the playground
   await expect(page.getByText('Wool cap')).toBeVisible()
   await page.getByRole('link', { name: 'AI Playground' }).click()
   await page.getByText('Say hello').click()
-  await page.getByText('Browse categories').click()
+  await page
+    .getByText('Welcome!', { exact: false })
+    .or(page.getByText(/What are you looking for/))
+    .waitFor()
+  await page.getByPlaceholder('Ask about your products…').fill('Browse categories')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
   await page.getByText('Woollens').click()
   await page.getByText('Add to cart').click()
   await expect(page.getByText(/Subtotal/)).toBeVisible()

@@ -37,7 +37,12 @@ async function connect() {
       idle_timeout: 10,
       ssl: 'require',
     })
-    return (fn: any) => db.begin((tx) => fn((sql, p = []) => tx.unsafe(sql, p)))
+    return (fn: any) =>
+      db.begin(async (tx) => {
+        // Supabase installs pgvector in extensions. Pooler sessions may change per transaction.
+        await tx.unsafe('SET LOCAL search_path TO public, extensions')
+        return fn((sql, p = []) => tx.unsafe(sql, p))
+      })
   }
   check(!env.VERCEL && (env.LOCAL_DEV === '1' || env.VITEST), 'Database required')
   const { PGlite } = await import('@electric-sql/pglite'),

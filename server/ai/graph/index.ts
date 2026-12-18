@@ -47,6 +47,13 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     currency = s.settings.currency || 'LKR',
     money = (n: number) => fmt(n, currency)
   const translate = language(t, text, settings.language, action)
+  const natural =
+    typeof ai.answer === 'string' &&
+    !/https?:|www\.|\d|[<>]|\*\*|\b(refund|discount|confirmed|cancelled|reserved|added|in stock|sold out)\b/i.test(
+      ai.answer,
+    )
+      ? ai.answer.trim()
+      : ''
   const say = (text: string, buttons: any[] = [], images: string[] = [], share?: string) => [
     output.parse({
       text: translate(text.slice(0, 3900)),
@@ -111,7 +118,8 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     )
   }
   if (/^(hi|hey|hello|start|menu|ayubowan)$/.test(q) || /^(ආයුබෝවන්|வணக்கம்)/u.test(raw))
-    return say(settings.greeting || 'Welcome! How can I help?', menu)
+    return say(settings.greeting || 'Hi! What are you looking for today?', q === 'menu' ? menu : [])
+  if (ai.intent === 'chat' && natural && !/[{}]/.test(natural)) return say(natural)
   if (
     /^(browse categories|shop|categories|continue shopping|i don t know what to buy)$/.test(q) ||
     ai.intent === 'categories'
@@ -251,10 +259,13 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
       q,
     )
   ) {
-    const source = ai.passages?.[ai.source] || ai.passages?.[0]
+    const source = ai.source === -1 ? null : ai.passages?.[ai.source] || ai.passages?.[0]
     return say(
-      source || s.settings.info || settings.fallback || 'I don’t have that information yet.',
-      [btn('Contact support'), btn('Browse categories')],
+      source ||
+        s.settings.info ||
+        settings.fallback ||
+        'I’m not sure about that. Would you like me to get the team to check?',
+      source ? [] : [btn('Contact support')],
     )
   }
   const compare = q.startsWith('compare') || ai.intent === 'compare',
@@ -352,6 +363,22 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
       found = []
     if (colours.length) found = found.filter((v) => colours.includes(v.colour))
     if (sizes.length) found = found.filter((v) => sizes.includes(v.size))
+    if (
+      ai.picked &&
+      !adding &&
+      !compare &&
+      !amount &&
+      !/colours|colors|sizes|options|compare/.test(q)
+    ) {
+      const pick = catalog.find((v) => v.id === ai.picked)
+      if (
+        pick &&
+        (!colours.length || colours.includes(pick.colour)) &&
+        (!sizes.length || sizes.includes(pick.size)) &&
+        (found.includes(pick) || !found.length)
+      )
+        found = [pick]
+    }
     if (amount) found = found.filter((v) => price(v) < amount)
     if (selected && q.includes('cheaper')) found = found.filter((v) => price(v) < price(selected))
     if (/cheaper|recommend|gift/.test(q) || ai.intent === 'recommend')
@@ -359,10 +386,8 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   }
   if (!found.length)
     return say(
-      ai.passages?.[0] ||
-        settings.fallback ||
-        'I couldn’t find an exact match. Try another product or colour.',
-      [btn('Browse categories'), btn('New arrivals'), btn('Contact support')],
+      settings.fallback ||
+        'I couldn’t find an exact match. What style or budget do you have in mind?',
     )
   if (adding && has(q, 'both') && found.length !== 2)
     return say('Please show me the two products you want first.', [btn('Browse categories')])
@@ -393,27 +418,31 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   return shown.flatMap((v, n) => {
     const p = product(v),
       images = run('get_variant_images', { key: v.id })
-    const buttons = [...(v.stock ? [btn('Add to cart', 'add:' + v.id)] : []), btn('View cart')]
+    const buttons =
+      v.stock && (action || compare || shown.length > 1) ? [btn('Add to cart', 'add:' + v.id)] : []
     if (n === shown.length - 1) {
       if (page) buttons.push(btn('Previous', 'page:' + (page - 1)))
       if (found.length > (page + 1) * 3) buttons.push(btn('Next', 'page:' + (page + 1)))
     }
-    return say(
-      [
-        title(v),
-        money(price(v)) + '  ·  ' + (v.stock ? v.stock + ' available' : 'Sold out'),
-        p.description,
-        p.material,
-        p.specifications,
-        p.warranty,
-        p.delivery,
-        images.length ? '' : 'Exact variant image unavailable.',
-      ]
-        .filter(Boolean)
-        .join('\n'),
-      buttons,
-      images,
-    )
+    const cost = money(price(v))
+    const template = ai.picked === v.id && natural.includes('{item}') && !compare ? natural : ''
+    const detail = compare
+      ? [p.material, p.specifications, p.warranty].filter(Boolean).join(', ')
+      : p.description
+    let line = template
+      ? template
+          .replaceAll('{item}', title(v))
+          .replaceAll('{price}', cost)
+          .replaceAll('{stock}', v.stock ? 'available' : 'sold out')
+      : (v.stock ? title(v) + ' is ' + cost + '.' : title(v) + ' is sold out right now.') +
+        (detail ? ' ' + detail.slice(0, 240) : '')
+    if (template && !template.includes('{price}') && v.stock && /price|cost|much|kiyada/.test(q))
+      line += ' ' + cost + '.'
+    if (template && !v.stock && !template.includes('{stock}'))
+      line += ' This option is sold out right now.'
+    if (!images.length && /image|photo|picture|show me/.test(q))
+      line += ' I don’t have a photo of this exact option yet.'
+    return say(line, buttons, images)
   })
 }
 const State = Annotation.Root({
@@ -422,7 +451,12 @@ const State = Annotation.Root({
   result: Annotation<Reply[]>(),
 })
 const graph = new StateGraph(State)
-  .addNode('model', async ({ ctx }) => ({ ai: await assist(ctx.key, ctx.thread, ctx.text) }))
+  .addNode('model', async ({ ctx }) => ({
+    ai: await assist(ctx.key, ctx.thread, ctx.text).catch((error) => {
+      console.warn('Assistant fallback', error?.code || 'unavailable')
+      return { unavailable: true }
+    }),
+  }))
   .addNode('respond', async ({ ctx, ai }) => ({
     result: await store(ctx.key, (s) => {
       const t = get(s.conversations, ctx.thread)
