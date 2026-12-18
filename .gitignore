@@ -1,0 +1,9 @@
+.env*
+!.env.example
+.model
+.data*
+node_modules
+dist
+test-results
+playwright-report
+.vercel

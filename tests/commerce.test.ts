@@ -1,0 +1,334 @@
+import { it, beforeAll, expect, vi } from 'vitest'
+import app from '../server/app.js'
+import { provision } from '../server/auth/index.js'
+import { query, store, env, add, get, id } from '../server/db.js'
+import { converse } from '../server/ai/graph/index.js'
+import { retrieve, embed } from '../server/ai/retrieval/index.js'
+import { hook } from '../server/integrations/telegram/index.js'
+import { readFileSync } from 'node:fs'
+import sharp from 'sharp'
+let cookie = '',
+  a = '',
+  b = '',
+  admin = '',
+  key = '',
+  link = '',
+  secret = '',
+  uid = 0
+const password = 'long-Example1234'
+const call = async (path, body?: any, auth = cookie) =>
+  app.request('/api/' + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { cookie: auth, 'content-type': 'application/json', 'x-relay': '1' },
+    body: body ? JSON.stringify(body) : undefined,
+  })
+async function ok(path, body?: any) {
+  const r = await call(path, body)
+  const data: any = await r.json()
+  expect(r.status, JSON.stringify(data.error)).toBe(200)
+  return data
+}
+async function login(username, pass = password) {
+  const r = await call('login', { username, password: pass })
+  expect(r.status).toBe(200)
+  cookie = r.headers.get('set-cookie')!.split(';')[0]
+  return cookie
+}
+const action = (op, extra = {}) => ok('action', { op, ...extra })
+const outbound: any[] = []
+let fail = false
+beforeAll(async () => {
+  Object.assign(env, {
+    DEMO: '0',
+    APP_SECRET: 'x'.repeat(36),
+    PUBLIC_URL: 'https://example.test',
+    AZURE_OPENAI_API_KEY: 'mock-key',
+    AZURE_OPENAI_BASE_URL: 'https://model.test/v1',
+    AZURE_OPENAI_DEPLOYMENT: 'test',
+    EMBEDDINGS: 'off',
+  })
+  vi.stubGlobal('fetch', async (url, init) => {
+    if (String(url).includes('model.test')) {
+      if (fail) return new Response('{}', { status: 429 })
+      return Response.json({
+        id: 'mock',
+        output: [
+          {
+            type: 'message',
+            content: [
+              {
+                type: 'output_text',
+                text: JSON.stringify({ intent: 'search', query: 'shirt', source: -1, answer: '' }),
+              },
+            ],
+          },
+        ],
+        usage: {
+          input_tokens: 100,
+          output_tokens: 50,
+          total_tokens: 150,
+          input_tokens_details: { cached_tokens: 10 },
+          output_tokens_details: { reasoning_tokens: 20 },
+        },
+      })
+    }
+    const data = typeof init.body === 'string' ? JSON.parse(init.body) : init.body
+    if (String(url).endsWith('setWebhook')) secret = data.secret_token
+    outbound.push(data)
+    return Response.json({
+      ok: true,
+      result: String(url).endsWith('getMe') ? { username: 'relay_bot', id: 42 } : true,
+    })
+  })
+  await provision(
+    { username: 'owner', name: 'Test', email: 'owner@example.test', password, tokens: 0 },
+    'test',
+    true,
+    false,
+  )
+  admin = await login('owner')
+  for (const username of ['seller_a', 'seller_b'])
+    await ok('admin', {
+      op: 'create',
+      username,
+      name: username,
+      email: username + '@example.test',
+      password,
+      tokens: 100000,
+    })
+  for (const username of ['seller_b', 'seller_a']) {
+    await login(username)
+    expect((await call('store')).status).toBe(403)
+    await ok('password', { password: password + 'new' })
+    await login(username, password + 'new')
+    if (username === 'seller_a') a = cookie
+    else b = cookie
+  }
+  key = (await ok('me')).store_id
+}, 60000)
+const send = async (text, update_id = ++uid, cb = '') => {
+  const m = { text, chat: { id: 7, type: 'private' }, from: { id: 7, first_name: 'Ana' } }
+  await hook(link, secret, {
+    update_id,
+    ...(cb ? { callback_query: { id: 'c', message: m, from: m.from, data: cb } } : { message: m }),
+  })
+  return (await ok('store')).messages.sort((a, b) => a.date.localeCompare(b.date)).at(-1)
+}
+it('sets up storefront with actual image uploads and a private knowledge index', async () => {
+  await action('categories', { name: 'T-shirts' })
+  const category = (await ok('store')).categories[0].id
+  const variants: any[] = []
+  for (const colour of ['Red', 'Black']) {
+    const data = (
+      await sharp({ create: { width: 20, height: 20, channels: 3, background: colour } })
+        .png()
+        .toBuffer()
+    ).toString('base64')
+    const { file } = await action('upload', { data })
+    variants.push({ colour, sku: colour, price: 250000, size: 'L', stock: 2, images: [{ file }] })
+  }
+  await action('products', { name: 'Oversized T-shirt', category, variants })
+  await action('ai', {
+    name: 'Luna',
+    language: 'English',
+    enabled: true,
+    greeting: 'Hi Ana!',
+    tone: 'Warm',
+    instructions: 'Be helpful',
+    strategy: '',
+    preferences: '',
+    unavailable: '',
+    escalation: '',
+    fallback: '',
+  })
+  await action('business', {
+    name: 'Alpha',
+    currency: 'LKR',
+    info: '',
+    fee: 20000,
+    freeAbove: 0,
+    pickup: false,
+  })
+  await action('document', {
+    title: 'Returns',
+    type: 'FAQ',
+    text: 'Returns accepted within seven days.',
+  })
+  expect((await retrieve(key, 'returns'))[0].passage).toContain('seven')
+  await action('bot', { mode: 'connect', token: '123:' + 'a'.repeat(35) })
+  link = (await ok('store')).bot.id
+  expect((await ok('store')).bot.token).toBeUndefined()
+})
+it('routes Telegram messages, switches images, compares, checks out and rejects replay', async () => {
+  expect((await send('hi')).text).toBe('Hi Ana!')
+  const red = await send('Show me red T-shirts'),
+    black = await send('Show me the black version')
+  expect(red.text).toContain('Red')
+  expect(black.text).toContain('Black')
+  expect(red.images[0]).toBeTruthy()
+  expect(black.images[0]).not.toBe(red.images[0])
+  expect(outbound.filter((x) => x instanceof FormData)).toHaveLength(2)
+  await send('Compare both')
+  expect((await send('Add both in size L')).text).toContain('5,000')
+  expect((await send('Remove the red T-shirt')).text).toContain('2,500')
+  expect((await send('checkout')).text).toContain('name')
+  await send('Ana Silva')
+  await send('0771234567')
+  await send('123 Main Road')
+  const summary = await send('Cash on delivery')
+  expect(summary.text).toContain('2,700')
+  const callback = outbound.at(-1).reply_markup.inline_keyboard[0][0].callback_data
+  expect((await ok('store')).orders).toHaveLength(0)
+  expect((await send('', ++uid, callback)).text).toContain('RL-')
+  await send('', uid, callback)
+  await send('', ++uid, callback)
+  const s = await ok('store')
+  expect(s.orders).toHaveLength(1)
+  expect(s.product_variants.find((v) => v.colour === 'Black').stock).toBe(1)
+  expect(s.balance).toBe(99700)
+  expect(s.token_usage[0].reasoning).toBe(20)
+  expect(s.token_ledger.length).toBe(5)
+}, 30000)
+it('isolates store records, media, operations and roles', async () => {
+  const s = await ok('store')
+  cookie = b
+  const other = await ok('store')
+  for (const k of [
+    'products',
+    'product_images',
+    'customers',
+    'conversations',
+    'orders',
+    'ai_settings',
+    'knowledge_documents',
+  ])
+    expect(other[k]).toHaveLength(0)
+  expect((await call('image/' + s.product_images[0].file)).status).toBe(404)
+  expect(
+    (await call('action', { op: 'stock', id: s.product_variants[0].id, delta: 1, reason: 'test' }))
+      .status,
+  ).toBe(404)
+  expect((await call('admin')).status).toBe(403)
+  expect(await retrieve(other.id, 'returns')).toEqual([])
+  cookie = a
+})
+it('prevents overselling, stale actions and automated replies during takeover', async () => {
+  expect((await send('Give me two black T-shirts')).text).toContain('enough')
+  const callback = outbound.at(-1).reply_markup.inline_keyboard[0][0].callback_data
+  await store(key, (s) => {
+    get(s.callback_actions, callback).expires = 0
+  })
+  const before = (await ok('store')).messages.length
+  await send('', ++uid, callback)
+  expect((await ok('store')).messages).toHaveLength(before)
+  const t = (await ok('store')).conversations[0]
+  await action('thread', { id: t.id, paused: true })
+  expect((await send('hi')).role).toBe('customer')
+  await action('thread', { id: t.id, paused: false })
+  await expect(hook(link, 'wrong', {})).rejects.toThrow()
+})
+it('protects inventory in playground and restores reserved quota on model failure', async () => {
+  const before = await ok('store')
+  fail = true
+  for (const text of [
+    'red shirt',
+    'add this one',
+    'checkout',
+    'Ana, 0771234567, 123 Main Road',
+    'cash on delivery',
+    'confirm order',
+  ])
+    await action('chat', { text })
+  const s = await ok('store')
+  expect(s.orders.length).toBe(before.orders.length)
+  expect(s.balance).toBe(before.balance)
+  expect(s.token_usage.some((x) => x.status === 'Failed')).toBe(true)
+  expect(s.messages.some((x) => x.text.includes('Playground checkout complete'))).toBe(true)
+  await store(key, (s) => {
+    s.balance = 0
+  })
+  await action('chat', { text: 'red shirts' })
+  expect((await ok('store')).token_usage.length).toBe(s.token_usage.length)
+})
+it.skipIf(!process.env.TEST_MODEL)(
+  'indexes and finds related text with local MiniLM when installed',
+  async () => {
+    if (!process.env.TEST_MODEL) return
+    env.EMBEDDINGS = 'local'
+    expect((await embed('shirts'))?.length).toBe(384)
+    await action('document', {
+      title: 'Shipping',
+      type: 'FAQ',
+      text: 'Delivery takes two business days.',
+    })
+    expect((await retrieve(key, 'how soon will my package arrive')).length).toBeGreaterThan(0)
+  },
+  20000,
+)
+it.skipIf(!process.env.TEST_MODEL)('uses semantic product search and reindexes edits', async () => {
+  if (!process.env.TEST_MODEL) return
+  env.EMBEDDINGS = 'local'
+  await action('products', {
+    name: 'Waterproof mountain hiking boots',
+    description: 'Outdoor footwear for trekking',
+    variants: [{ sku: 'HIKE', price: 300000, stock: 2 }],
+  })
+  expect(
+    (await query("select id from embeddings where store_id=$1 and data ? 'product'", [key])).length,
+  ).toBe(1)
+  await action('chat', { text: 'outdoor footwear' })
+  expect((await ok('store')).messages.some((m) => m.text.includes('Waterproof mountain'))).toBe(
+    true,
+  )
+})
+it('rejects ambiguous removal and invalidates an earlier checkout after a price change', async () => {
+  await send('clear cart')
+  await send('red t-shirt')
+  await send('add this one')
+  const msg = await send('remove the t-shirt')
+  expect(msg.text).toContain('Which item')
+  await send('checkout')
+  const t = (await ok('store')).conversations.find((t) => t.channel === link)
+  const checkout = await store(
+    key,
+    (s) =>
+      s.checkout_sessions.find((c) => c.cart === s.carts.find((x) => x.customer === t.customer).id),
+    false,
+  )
+  expect(checkout.confirmation).toBeTruthy()
+  await store(key, (s) => {
+    s.product_variants.find((v) => v.colour === 'Red').price += 500
+  })
+  expect((await send('confirm order')).text).toContain('price changed')
+  expect((await ok('store')).orders).toHaveLength(1)
+})
+it('restocks a cancelled order exactly once', async () => {
+  const [o] = (await ok('store')).orders
+  await action('order', { id: o.id, status: 'Cancelled', paid: false })
+  await action('order', { id: o.id, status: 'Cancelled', paid: false })
+  expect((await ok('store')).product_variants.find((v) => v.colour === 'Black').stock).toBe(2)
+})
+it('enforces explicit admin suspension and session invalidation', async () => {
+  const seller = (await ok('store')).id
+  cookie = admin
+  await ok('admin', { op: 'status', id: seller, status: 'Suspended' })
+  expect((await call('store', undefined, a)).status).toBe(401)
+  await ok('admin', { op: 'status', id: seller, status: 'Active' })
+  expect((await call('store', undefined, a)).status).toBe(401)
+})
+it('never interprets numeric UUID segments on an add button as quantity', async () => {
+  const { answer } = await import('../server/ai/graph/index.js')
+  await store(
+    key,
+    (s) => {
+      const t = s.conversations.find((t) => t.channel === 'play')
+      const v = s.product_variants[0]
+      v.id = '11111111-1111-4111-8111-111111111111'
+      v.stock = 3
+      s.cart_items = []
+      const [r] = answer(s, t, 'Add to cart', 'add:' + v.id)
+      expect(r.text).toContain('× 1')
+    },
+    false,
+  )
+})

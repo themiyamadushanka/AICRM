@@ -1,0 +1,539 @@
+import { Annotation, StateGraph, START, END } from '@langchain/langgraph'
+import { z } from 'zod'
+import { store, add, get, check, now, id, type Store } from '../../db.js'
+import { commerce, price, label, fmt, available } from '../tools/index.js'
+import { language } from './language.js'
+import { assist } from '../provider.js'
+const output = z.object({
+  text: z.string().min(1).max(3900),
+  images: z.array(z.string()).max(10),
+  buttons: z.array(z.object({ title: z.string(), action: z.string() })),
+  share: z.string().optional(),
+})
+export type Reply = z.infer<typeof output>
+const btn = (title: string, action = title) => ({ title, action })
+const menu = [
+  btn('Browse categories'),
+  btn('New arrivals'),
+  btn('Special offers'),
+  btn('View cart'),
+  btn('Track order'),
+  btn('Contact support'),
+]
+const norm = (s: string) =>
+  s
+    .toLowerCase()
+    .replace(/t[ -]?shirts?/g, 'tshirt')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+const has = (text: string, v: string) =>
+  !!v && (' ' + norm(text) + ' ').includes(' ' + norm(v) + ' ')
+function route(text: string, action: string, active: boolean) {
+  if (action) return 'direct'
+  if (
+    active ||
+    /^(hi|hey|hello|start|cart|checkout|track|help|support|menu|shop|categories|orders|confirm order|cancel checkout|edit details|browse categories|view cart|clear cart|new arrivals|special offers|track order|contact support|continue shopping)$|^(add |give me |change |remove |clear |delete |show my cart|cancel (my )?order|compare|set quantity)/i.test(
+      norm(text),
+    )
+  )
+    return 'direct'
+  return 'model'
+}
+export function answer(s: Store, t: any, text: string, action = '', ai: any = {}): Reply[] {
+  const { run, checkout: c, lines } = commerce(s, t, t.channel === 'play'),
+    settings = s.ai_settings[0] || {}
+  const raw = action || text.trim(),
+    q = norm(raw),
+    currency = s.settings.currency || 'LKR',
+    money = (n: number) => fmt(n, currency)
+  const translate = language(t, text, settings.language, action)
+  const say = (text: string, buttons: any[] = [], images: string[] = [], share?: string) => [
+    output.parse({
+      text: translate(text.slice(0, 3900)),
+      buttons: buttons.map((b) => ({ ...b, title: translate(b.title) })),
+      images: images.slice(0, 10),
+      share,
+    }),
+  ]
+  const catalog = s.product_variants.filter((v) => available(s, v)),
+    product = (v: any) => get(s.products, v.product)
+  const title = (v: any) => [product(v).name, label(v)].filter(Boolean).join(' · ')
+  const cart = (prefix = '') => {
+    const x = run('get_cart')
+    return say(
+      prefix +
+        (x.items.length
+          ? x.items
+              .map(
+                (i, n) =>
+                  n +
+                  1 +
+                  '. ' +
+                  i.name +
+                  ' ' +
+                  i.option +
+                  ' × ' +
+                  i.quantity +
+                  ' — ' +
+                  money(i.price * i.quantity) +
+                  (i.available ? '' : ' (unavailable)'),
+              )
+              .join('\n') +
+            '\nSubtotal  ' +
+            money(x.subtotal)
+          : 'Your cart is empty.'),
+      [
+        ...x.items
+          .slice(0, 8)
+          .flatMap((i, n) => [
+            btn('− ' + (n + 1), 'minus:' + i.id),
+            btn('+ ' + (n + 1), 'plus:' + i.id),
+            btn('Remove ' + (n + 1), 'remove:' + i.id),
+          ]),
+        ...(x.items.length ? [btn('Checkout'), btn('Clear cart')] : []),
+        btn('Continue shopping'),
+      ],
+    )
+  }
+  if (/^cancel (my )?order/.test(q)) {
+    run('request_order_cancellation')
+    return say('The team will review your cancellation request.')
+  }
+  if (/^(contact support|support|help|human|agent|complaint)$/.test(q) || ai.intent === 'human') {
+    run('request_human_support')
+    return say('I’ve asked the team to join this conversation.')
+  }
+  if (/^((track|where is|status of)( my)?( order)?|orders)$/.test(q) || ai.intent === 'track') {
+    const o = run('get_order_status')
+    return say(
+      o ? o.ref + ' · ' + o.status + ' · ' + (o.paid ? 'Paid' : 'Unpaid') : 'No orders yet.',
+      menu,
+    )
+  }
+  if (/^(hi|hey|hello|start|menu|ayubowan)$/.test(q) || /^(ආයුබෝවන්|வணக்கம்)/u.test(raw))
+    return say(settings.greeting || 'Welcome! How can I help?', menu)
+  if (
+    /^(browse categories|shop|categories|continue shopping|i don t know what to buy)$/.test(q) ||
+    ai.intent === 'categories'
+  ) {
+    const cats = run('list_categories')
+    return say(cats.length ? 'What would you like to explore?' : 'Browse our latest products.', [
+      ...cats.slice(0, 35).map((x) => btn(x.name, 'cat:' + x.id)),
+      btn('New arrivals'),
+      btn('View cart'),
+    ])
+  }
+  if (/^(view cart|show my cart|cart|edit cart)$/.test(q) || ai.intent === 'cart') {
+    c.active = false
+    delete c.confirmation
+    return cart()
+  }
+  if (/^clear (cart|everything|my cart)$/.test(q)) {
+    run('clear_cart')
+    return cart()
+  }
+  if (q === 'cancel checkout') {
+    c.active = false
+    delete c.confirmation
+    return cart('Checkout cancelled.\n')
+  }
+  if (action && /^(minus|plus|remove):/.test(action)) {
+    const [op, key] = action.split(':'),
+      line = get(lines(), key),
+      quantity = line.quantity + (op === 'plus' ? 1 : -1)
+    if (op === 'remove' || !quantity) run('remove_cart_item', { key })
+    else run('update_cart_quantity', { key, quantity })
+    return cart()
+  }
+  if (/^(remove|delete|change|set quantity)/.test(q)) {
+    const [from, to] = q.split(' to ')
+    const matches = lines().filter((l, n) => {
+      const v = get(s.product_variants, l.variant)
+      return (
+        has(from, v.colour) ||
+        has(from, product(v).name) ||
+        has(from, ['first', 'second', 'third'][n]) ||
+        has(from, String(n + 1))
+      )
+    })
+    if (matches.length !== 1) return cart('Which item? Please choose its number.\n')
+    const item = matches[0],
+      key = item.id,
+      v = get(s.product_variants, item.variant)
+    if (!to && /^(remove|delete)/.test(q)) run('remove_cart_item', { key })
+    else if (/^\d+$/.test(to)) run('update_cart_quantity', { key, quantity: Number(to) })
+    else {
+      const vs = catalog.filter(
+        (x) =>
+          x.product === v.product &&
+          (has(to || '', x.size) || has(to || '', x.colour)) &&
+          (has(to || '', x.size) || x.size === v.size) &&
+          (has(to || '', x.colour) || x.colour === v.colour),
+      )
+      if (vs.length !== 1) return cart('Please specify the colour and size.\n')
+      run('change_cart_variant', { key, variant: vs[0].id })
+    }
+    return cart()
+  }
+  if (q === 'confirm order' || action.startsWith('confirm:')) {
+    if (!c.confirmation || !c.active || (action && action !== 'confirm:' + c.confirmation))
+      return say('Confirmation expired. Please check your cart.', [btn('View cart')])
+    if (t.channel === 'play') {
+      c.active = false
+      delete c.confirmation
+      return say('Playground checkout complete. No order was placed or stock changed.', menu)
+    }
+    const order = run('confirm_order', { key: c.confirmation })
+    return say('Order received! Reference ' + order.ref + ' · ' + money(order.total), [
+      btn('Track order'),
+    ])
+  }
+  if (c.active || q === 'checkout' || q === 'edit details') {
+    if (!lines().length) return cart()
+    if (!run('get_cart').items.every((i) => i.available))
+      return cart('Please update unavailable items.\n')
+    if (q === 'edit details')
+      for (const k of ['name', 'phone', 'address', 'payment', 'delivery']) delete c[k]
+    const details: any = {}
+    if (!['checkout', 'edit details'].includes(q)) {
+      if (['delivery', 'pickup'].includes(q) && (q === 'delivery' || s.settings.pickup))
+        details.delivery = q === 'pickup' ? 'Pickup' : 'Delivery'
+      else if (['cash on delivery', 'manual payment'].includes(q))
+        details.payment = q === 'manual payment' ? 'Manual payment' : 'Cash on delivery'
+      else {
+        const phone = raw.match(/\+?\d[\d ()-]{6,17}\d/)?.[0]
+        if (phone) {
+          details.phone = phone
+          const [a, b] = raw.split(phone).map((x) => x.replace(/^[,\s;]+|[,\s;]+$/g, ''))
+          if (a) details.name = a
+          if (b) details.address = b
+        } else if (!c.name && raw.length >= 2) details.name = raw.slice(0, 100)
+        else if (c.phone && raw.length >= 4) details.address = raw.slice(0, 500)
+      }
+    }
+    run('update_checkout_details', { details })
+    const cancel = [btn('Cancel checkout')]
+    if (!c.name) return say('What name should we use for delivery?', cancel)
+    if (!c.phone) return say('What’s your phone number?', cancel, [], 'contact')
+    if (!c.address) return say('What’s your delivery address?', cancel, [], 'location')
+    if (!s.settings.pickup) c.delivery = 'Delivery'
+    if (!c.delivery)
+      return say('Choose a delivery method.', [btn('Delivery'), btn('Pickup'), ...cancel])
+    if (!c.payment)
+      return say('How would you like to pay?', [
+        btn('Cash on delivery'),
+        btn('Manual payment'),
+        ...cancel,
+      ])
+    const x = run('prepare_order_summary')
+    return say(
+      [
+        cart()[0].text,
+        c.name,
+        c.phone,
+        c.address,
+        c.delivery + ' ' + money(x.fee),
+        c.payment,
+        'Total ' + money(x.total),
+        'Confirm this order?',
+      ].join('\n'),
+      [
+        btn('Confirm order', 'confirm:' + c.confirmation),
+        btn('Edit details'),
+        btn('Edit cart'),
+        ...cancel,
+      ],
+    )
+  }
+  if (
+    ai.intent === 'support' ||
+    /\b(refunds?|returns?|polic(y|ies)|hours|shipping|delivery|payment|warranty|size guide)\b/.test(
+      q,
+    )
+  ) {
+    const source = ai.passages?.[ai.source] || ai.passages?.[0]
+    return say(
+      source || s.settings.info || settings.fallback || 'I don’t have that information yet.',
+      [btn('Contact support'), btn('Browse categories')],
+    )
+  }
+  const compare = q.startsWith('compare') || ai.intent === 'compare',
+    adding = /^(add|give me|buy)\b/.test(q)
+  const words = q + ' ' + norm(ai.query || '')
+  const colours = catalog.filter((v) => has(words, v.colour)).map((v) => v.colour),
+    sizes = catalog.filter((v) => has(words, v.size)).map((v) => v.size)
+  let found = catalog
+  const recent = (t.recent || []).map((k) => catalog.find((v) => v.id === k)).filter(Boolean)
+  const selected = recent.at(-1)
+  const amount =
+    Number(
+      raw.match(/(?:under|below|less than)\s*(?:rs\.?|lkr)?\s*([\d,]+)/i)?.[1]?.replaceAll(',', ''),
+    ) * 100
+  const [verb, key, pageText] = action.split(':')
+  let page = 0
+  if (['choose', 'add'].includes(verb)) found = [get(catalog, key)]
+  else if (verb === 'cat') found = run('list_category_products', { key })
+  else if (verb === 'page') {
+    found = (t.results || []).map((k) => catalog.find((v) => v.id === k)).filter(Boolean)
+    page = Number(key)
+  } else if (q === 'special offers') found = found.filter((v) => v.discount != null)
+  else if (q === 'new arrivals') found = found.slice().reverse()
+  else if (compare || has(q, 'both'))
+    found = recent
+      .slice(-2)
+      .map((v) =>
+        sizes.length
+          ? catalog.find(
+              (x) => x.product === v.product && x.colour === v.colour && sizes.includes(x.size),
+            )
+          : v,
+      )
+      .filter(Boolean)
+  else {
+    const terms = words
+      .split(' ')
+      .filter(
+        (w) =>
+          w.length > 2 &&
+          ![
+            'and',
+            'show',
+            'with',
+            'have',
+            'the',
+            'you',
+            'what',
+            'size',
+            'this',
+            'that',
+            'one',
+            'two',
+            'for',
+            'add',
+            'under',
+            'version',
+            'please',
+            'colour',
+            'blacklist',
+            'give',
+            'these',
+            'other',
+            'available',
+            'image',
+            'picture',
+            'some',
+            'want',
+            'like',
+            'can',
+          ].includes(w),
+      )
+    const matches = found.filter((v) =>
+      terms.some((w) => norm(product(v).search || product(v).name).includes(w)),
+    )
+    if (matches.length) found = matches
+    else if (ai.related?.length && !selected && !colours.length && !sizes.length)
+      found = found.filter((v) => ai.related.includes(v.product))
+    else if (
+      selected &&
+      !/cheaper|recommend|gift/.test(q) &&
+      (/version|this|one|size|colour|image|picture/.test(q) || colours.length || sizes.length)
+    )
+      found =
+        adding && !colours.length && !sizes.length
+          ? [selected]
+          : found.filter((v) => v.product === selected.product)
+    else if (
+      !amount &&
+      !colours.length &&
+      !sizes.length &&
+      !/cheaper|recommend|gift|products|all|browse/.test(q) &&
+      ai.intent !== 'recommend'
+    )
+      found = []
+    if (colours.length) found = found.filter((v) => colours.includes(v.colour))
+    if (sizes.length) found = found.filter((v) => sizes.includes(v.size))
+    if (amount) found = found.filter((v) => price(v) < amount)
+    if (selected && q.includes('cheaper')) found = found.filter((v) => price(v) < price(selected))
+    if (/cheaper|recommend|gift/.test(q) || ai.intent === 'recommend')
+      found = found.filter((v) => v.stock).sort((a, b) => price(a) - price(b))
+  }
+  if (!found.length)
+    return say(
+      ai.passages?.[0] ||
+        settings.fallback ||
+        'I couldn’t find an exact match. Try another product or colour.',
+      [btn('Browse categories'), btn('New arrivals'), btn('Contact support')],
+    )
+  if (adding && has(q, 'both') && found.length !== 2)
+    return say('Please show me the two products you want first.', [btn('Browse categories')])
+  if (adding && found.length === (has(q, 'both') ? 2 : 1)) {
+    const quantity = action
+      ? 1
+      : Number(q.match(/^(?:add|buy|give me) (\d+)\b/)?.[1] || (has(q, 'two') ? 2 : 1))
+    if (
+      found.some(
+        (v) => v.stock < quantity + (lines().find((l) => l.variant === v.id)?.quantity || 0),
+      )
+    )
+      return say(settings.unavailable || 'There isn’t enough stock.', [
+        btn('New arrivals'),
+        btn('View cart'),
+      ])
+    found.forEach((v) => run('add_cart_item', { variant: v.id, quantity }))
+    return cart()
+  }
+  if (verb !== 'page') t.results = found.map((v) => v.id)
+  const shown = found.slice(page * 3, page * 3 + 3)
+  t.recent = Array.from(
+    new Set([
+      ...recent.map((v) => v.id).filter((k) => !shown.some((v) => v.id === k)),
+      ...shown.map((v) => v.id),
+    ]),
+  ).slice(-8)
+  return shown.flatMap((v, n) => {
+    const p = product(v),
+      images = run('get_variant_images', { key: v.id })
+    const buttons = [...(v.stock ? [btn('Add to cart', 'add:' + v.id)] : []), btn('View cart')]
+    if (n === shown.length - 1) {
+      if (page) buttons.push(btn('Previous', 'page:' + (page - 1)))
+      if (found.length > (page + 1) * 3) buttons.push(btn('Next', 'page:' + (page + 1)))
+    }
+    return say(
+      [
+        title(v),
+        money(price(v)) + '  ·  ' + (v.stock ? v.stock + ' available' : 'Sold out'),
+        p.description,
+        p.material,
+        p.specifications,
+        p.warranty,
+        p.delivery,
+        images.length ? '' : 'Exact variant image unavailable.',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      buttons,
+      images,
+    )
+  })
+}
+const State = Annotation.Root({
+  ctx: Annotation<any>(),
+  ai: Annotation<any>(),
+  result: Annotation<Reply[]>(),
+})
+const graph = new StateGraph(State)
+  .addNode('model', async ({ ctx }) => ({ ai: await assist(ctx.key, ctx.thread, ctx.text) }))
+  .addNode('respond', async ({ ctx, ai }) => ({
+    result: await store(ctx.key, (s) => {
+      const t = get(s.conversations, ctx.thread)
+      if (
+        t.paused ||
+        t.revision !== ctx.revision ||
+        (s.ai_settings[0]?.enabled === false && t.channel !== 'play')
+      )
+        return []
+      let result: Reply[]
+      const before = structuredClone({
+        cart_items: s.cart_items,
+        carts: s.carts,
+        checkout_sessions: s.checkout_sessions,
+        orders: s.orders,
+        order_items: s.order_items,
+        payments: s.payments,
+        product_variants: s.product_variants,
+        inventory_transactions: s.inventory_transactions,
+      })
+      try {
+        result = answer(s, t, ctx.text, ctx.action, ai)
+      } catch (error: any) {
+        if (![400, 404].includes(error.status) && !(error instanceof z.ZodError)) throw error
+        Object.assign(s, before)
+        result = [
+          {
+            text:
+              error.status === 400
+                ? error.message
+                : 'That selection is no longer available. Please choose again.',
+            buttons: [btn('View cart'), btn('Browse categories')],
+            images: [],
+          },
+        ]
+      }
+      for (const r of result)
+        add(s.messages, { thread: t.id, role: 'assistant', private: ctx.active, ...r })
+      t.last = now()
+      t.intent =
+        ai?.intent ||
+        norm(ctx.action || ctx.text)
+          .split(' ')[0]
+          .slice(0, 32)
+      t.summary = result.map((r) => r.text.slice(0, 100)).join(' ')
+      if (ctx.event) {
+        const job = get(s.background_jobs, ctx.event)
+        job.revision = ctx.revision
+        job.replies = result
+        job.stage = 'sending'
+      }
+      return result
+    }),
+  }))
+  .addConditionalEdges(
+    START,
+    ({ ctx }) => (route(ctx.text, ctx.action, ctx.active) === 'direct' ? 'respond' : 'model'),
+    ['model', 'respond'],
+  )
+  .addEdge('model', 'respond')
+  .addEdge('respond', END)
+  .compile()
+export async function converse(
+  key: string,
+  channel: string,
+  external: string,
+  text: string,
+  action = '',
+  profile: any = {},
+  event = '',
+) {
+  const ctx = await store(key, (s) => {
+    let customer = s.customers.find((x) => x.channel === channel && x.external === external)
+    if (!customer)
+      customer = add(s.customers, {
+        external,
+        channel,
+        name: profile.name || 'Visitor',
+        username: profile.username,
+      })
+    customer.last = now()
+    const t =
+      s.conversations.find((x) => x.customer === customer.id) ??
+      add(s.conversations, { customer: customer.id, channel })
+    if (channel === 'play') t.paused = false
+    if (event) {
+      const j = get(s.background_jobs, event)
+      if (j.ctx) return j.ctx
+    }
+    t.last = now()
+    t.unread = channel !== 'play'
+    t.revision = id()
+    const active = s.checkout_sessions.find(
+      (x) => x.cart === s.carts.find((c) => c.customer === customer.id)?.id,
+    )?.active
+    add(s.messages, { thread: t.id, text, role: 'customer', private: !!active })
+    if (event) get(s.background_jobs, event).thread = t.id
+    const context = {
+      key,
+      channel,
+      thread: t.id,
+      revision: t.revision,
+      text,
+      action,
+      event,
+      active,
+      paused: t.paused || (channel !== 'play' && s.ai_settings[0]?.enabled === false),
+    }
+    if (event) get(s.background_jobs, event).ctx = context
+    return context
+  })
+  if (ctx.paused) return []
+  return (await graph.invoke({ ctx }, { recursionLimit: 5 })).result
+}

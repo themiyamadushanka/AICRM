@@ -1,0 +1,628 @@
+import { useState, useEffect, useRef } from 'react'
+import { Plus, Send, RotateCcw, MessageCircle, Pause, Play, BookOpen, Plug } from 'lucide-react'
+import {
+  Button,
+  Fields,
+  Field,
+  Modal,
+  Table,
+  Empty,
+  find,
+  byDate,
+  fmt,
+  date,
+  Badge,
+} from '../../lib/ui'
+import { Catalog, read } from './Catalog'
+import { Chart } from './Overview'
+function Chat({ s, play, act, pending }) {
+  const threads = s.conversations
+    .filter((t) => (play ? t.channel === 'play' : t.channel !== 'play'))
+    .sort((a, b) => b.last.localeCompare(a.last))
+  const [key, K] = useState(''),
+    [text, T] = useState(''),
+    [search, Q] = useState('')
+  const t = threads.find((t) => t.id === key) || threads[0] || {},
+    person = (id) => find(s.customers, id),
+    customer = person(t.customer)
+  const messages = s.messages
+    .filter((m) => m.thread === t.id)
+    .sort((a, b) => a.date.localeCompare(b.date))
+  const cart = s.carts.find((c) => c.customer === t.customer)
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (ref.current) ref.current.scrollTop = ref.current.scrollHeight
+  }, [messages.length, t.id])
+  const send = async (text, action = '') => {
+    if (text.trim() && (await act({ op: play ? 'chat' : 'reply', id: t.id, text, action }, '')))
+      T('')
+  }
+  return (
+    <div className={'panel ' + (play ? '' : 'inbox')}>
+      {!play && (
+        <div className="threads">
+          <div className="p-3">
+            <input
+              placeholder="Search conversations"
+              value={search}
+              onChange={(e) => Q(e.target.value)}
+            />
+          </div>
+          {threads
+            .filter((x) => person(x.customer).name.toLowerCase().includes(search.toLowerCase()))
+            .map((x) => (
+              <button
+                key={x.id}
+                onClick={() => {
+                  K(x.id)
+                  act({ op: 'thread', id: x.id }, '')
+                }}
+                className={t.id === x.id ? 'active' : ''}
+              >
+                <b>
+                  {person(x.customer).name} {x.unread ? ' •' : ''}
+                </b>
+                <small>{s.messages.filter((m) => m.thread === x.id).at(-1)?.text}</small>
+              </button>
+            ))}
+        </div>
+      )}
+      {!play && !t.id ? (
+        <Empty text="Connect Telegram to receive conversations" />
+      ) : (
+        <div className="min-w-0">
+          <div className="row heading">
+            <div>
+              <h2>{play ? s.ai_settings[0]?.name || 'AI Playground' : customer.name}</h2>
+              <p>
+                {play
+                  ? 'Test the assistant without placing real orders.'
+                  : (customer.phone || customer.username || '') +
+                    ' · ' +
+                    (t.paused ? 'AI paused' : 'AI active')}
+              </p>
+            </div>
+            {play ? (
+              <Button variant="outline" onClick={() => act({ op: 'resetPlay' }, 'Chat reset')}>
+                <RotateCcw />
+                Reset
+              </Button>
+            ) : (
+              <Button
+                variant="outline"
+                onClick={() => act({ op: 'thread', id: t.id, paused: !t.paused })}
+              >
+                {t.paused ? (
+                  <>
+                    <Play />
+                    Resume AI
+                  </>
+                ) : (
+                  <>
+                    <Pause />
+                    Take over
+                  </>
+                )}
+              </Button>
+            )}
+          </div>
+          <div className="chat" ref={ref}>
+            {!messages.length && (
+              <div className="empty">
+                <MessageCircle />
+                Start a conversation<Button onClick={() => send('Hi')}>Say hello</Button>
+              </div>
+            )}
+            {messages.map((m, i) => (
+              <div
+                key={m.id}
+                className={'bubble ' + ((m.role === 'customer') === play ? 'mine' : '')}
+              >
+                <small>
+                  {m.role} ·{' '}
+                  {new Date(m.date).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                </small>
+                <div className="flex gap-2 flex-wrap">
+                  {m.images?.map((f) => (
+                    <img key={f} src={'/api/image/' + f} />
+                  ))}
+                </div>
+                {m.text}
+                {play && m.buttons?.length > 0 && (
+                  <div className="flex gap-2 mt-3 flex-wrap">
+                    {m.buttons.map((b, n) => (
+                      <Button
+                        variant="outline"
+                        key={n}
+                        disabled={pending}
+                        onClick={() => send(b.title, b.action)}
+                      >
+                        {b.title}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+            {pending && <p>Working…</p>}
+          </div>
+          <form
+            className="inline p-4"
+            onSubmit={(e) => {
+              e.preventDefault()
+              send(text)
+            }}
+          >
+            <input
+              placeholder={play ? 'Ask about your products…' : 'Reply as seller…'}
+              value={text}
+              onChange={(e) => T(e.target.value)}
+            />
+            <Button disabled={pending || !text.trim() || (t.channel === 'fixture' && !play)}>
+              <Send />
+              Send
+            </Button>
+          </form>
+          {!play && (
+            <div className="p-4">
+              <b>Cart</b>{' '}
+              {s.cart_items
+                .filter((i) => i.cart === cart?.id)
+                .map((i) => find(s.product_variants, i.variant).sku + ' × ' + i.quantity)
+                .join(', ') || 'Empty'}
+              <p>
+                Orders ·{' '}
+                {s.orders
+                  .filter((o) => o.customer === customer.id)
+                  .map((o) => o.ref + ' ' + o.status)
+                  .join(', ') || 'None'}
+              </p>
+              {t.channel === 'fixture' && (
+                <small>Demo conversation · Telegram delivery disabled</small>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+const aiFields = [
+  ['name', 'Assistant name'],
+  ['language', 'Preferred language', ['English', 'Sinhala', 'Tamil', 'Singlish']],
+  ['greeting', 'Greeting', 'textarea'],
+  ['tone', 'Tone'],
+  ['strategy', 'Sales strategy'],
+  ['preferences', 'Recommendation preferences'],
+  ['unavailable', 'Out-of-stock message'],
+  ['instructions', 'Custom instructions', 'textarea'],
+  ['escalation', 'Human escalation rules'],
+  ['fallback', 'Fallback message'],
+  ['enabled', 'AI enabled', 'checkbox'],
+]
+const defaults = Object.fromEntries(aiFields.map(([k]) => [String(k), '']))
+export function Seller(props) {
+  const { view, act, s, pending } = props
+  const [d, set] = useState<any>(
+    view === 'AI Settings'
+      ? { ...defaults, name: 'Assistant', language: 'English', enabled: true, ...s.ai_settings[0] }
+      : {
+          info: '',
+          currency: 'LKR',
+          pickup: false,
+          ...s.settings,
+          name: s.name,
+          fee: (s.settings.fee || 0) / 100,
+          freeAbove: (s.settings.freeAbove || 0) / 100,
+        },
+  )
+  const [row, R] = useState<any>(),
+    [filter, F] = useState('')
+  const money = (n) => fmt(n, s.settings.currency)
+  const close = () => R(null)
+  const submit = async (body) => {
+    if (await act(body)) close()
+  }
+  const orders = view === 'Orders',
+    docs = view === 'Knowledge Base',
+    ai = view === 'AI Settings'
+  if (['Products', 'Categories', 'Inventory'].includes(view)) return <Catalog {...props} />
+  const orderStates = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled']
+  const usage = s.token_usage.sort(byDate),
+    total = (a) => a.reduce((n, u) => n + (u.total || 0), 0),
+    cost = usage.reduce((n, u) => n + (u.cost || 0), 0)
+  const iso = new Date().toISOString(),
+    daily = Array.from({ length: 30 }, (_, i) => {
+      const day = new Date(Date.now() - (29 - i) * 86400000).toISOString().slice(0, 10)
+      return { day: day.slice(5), Tokens: total(usage.filter((u) => u.date.startsWith(day))) }
+    })
+  const customerOrders = (id) => s.orders.filter((o) => o.customer === id)
+  return (
+    <>
+      <div className="pagehead">
+        <h1>{view}</h1>
+        {docs && (
+          <Button onClick={() => R({ type: 'FAQ', text: '' })}>
+            <Plus />
+            Add knowledge
+          </Button>
+        )}
+      </div>
+      {['Conversations', 'AI Playground'].includes(view) && (
+        <Chat {...props} play={view === 'AI Playground'} />
+      )}
+      {(orders || view === 'Customers') && (
+        <div className="panel">
+          <Table
+            extra={
+              <select aria-label="Filter" value={filter} onChange={(e) => F(e.target.value)}>
+                <option value="">All {view.toLowerCase()}</option>
+                {(orders ? orderStates : ['With orders', 'No orders']).map((n) => (
+                  <option key={n}>{n}</option>
+                ))}
+              </select>
+            }
+            headers={
+              orders
+                ? ['Order', 'Customer', 'Date', 'Status', 'Payment', 'Total', '']
+                : ['Customer', 'Contact', 'Tags', 'Orders', 'Paid', 'Last seen', '']
+            }
+            rows={
+              orders
+                ? [...s.orders]
+                    .sort(byDate)
+                    .filter((o) => !filter || o.status === filter)
+                    .map((o) => ({
+                      search: o.name + ' ' + o.ref,
+                      cells: [
+                        o.ref,
+                        o.name,
+                        date(o.date),
+                        <Badge>{o.status}</Badge>,
+                        <Badge>{o.paid ? 'Paid' : 'Unpaid'}</Badge>,
+                        money(o.total),
+                        <button className="link" onClick={() => R(o)}>
+                          Manage
+                        </button>,
+                      ],
+                    }))
+                : s.customers
+                    .filter(
+                      (c) =>
+                        c.channel !== 'play' &&
+                        (!filter || !!customerOrders(c.id).length === (filter === 'With orders')),
+                    )
+                    .sort((a, b) => b.last.localeCompare(a.last))
+                    .map((c) => ({
+                      search: [c.name, c.phone, c.username, c.tags].join(' '),
+                      cells: [
+                        c.name,
+                        c.phone || c.username || '—',
+                        c.tags,
+                        customerOrders(c.id).length,
+                        money(
+                          customerOrders(c.id).reduce(
+                            (n, o) => n + (o.paid && o.status !== 'Cancelled' ? o.total : 0),
+                            0,
+                          ),
+                        ),
+                        date(c.last),
+                        <button className="link" onClick={() => R(c)}>
+                          View
+                        </button>,
+                      ],
+                    }))
+            }
+          />
+          {row && (
+            <Modal title={row.ref || row.name} close={close}>
+              <div className="stack">
+                <p>{[row.name, row.phone, row.address, row.payment].filter(Boolean).join(' · ')}</p>
+                {orders ? (
+                  <>
+                    {row.cancelRequested && (
+                      <p className="error">Customer requested cancellation</p>
+                    )}
+                    {s.order_items
+                      .filter((i) => i.order === row.id)
+                      .map((i) => (
+                        <div key={i.id} className="row">
+                          <span>
+                            {i.name} {i.option} × {i.quantity}
+                          </span>
+                          {money(i.price * i.quantity)}
+                        </div>
+                      ))}
+                    <b>Total {money(row.total)}</b>
+                    <Fields
+                      d={row}
+                      set={R}
+                      list={[
+                        ['status', 'Order status', orderStates],
+                        ['paid', 'Payment received', 'checkbox'],
+                      ]}
+                    />
+                  </>
+                ) : (
+                  <>
+                    <Fields
+                      d={row}
+                      set={R}
+                      list={[
+                        ['tags', 'Tags'],
+                        ['notes', 'Private notes', 'textarea'],
+                      ]}
+                    />
+                    <b>Order history</b>
+                    {customerOrders(row.id).map((o) => (
+                      <div key={o.id}>
+                        {o.ref} · {o.status} · {money(o.total)}
+                      </div>
+                    ))}
+                    <b>Messages</b>
+                    {s.messages
+                      .filter((m) => find(s.conversations, m.thread).customer === row.id)
+                      .slice(-10)
+                      .map((m) => (
+                        <p key={m.id}>
+                          {m.role} · {m.text}
+                        </p>
+                      ))}
+                  </>
+                )}
+                <Button
+                  disabled={pending}
+                  onClick={() => {
+                    if (row.status !== 'Cancelled' || confirm('Cancel and return units to stock?'))
+                      submit({ ...row, op: orders ? 'order' : 'customer' })
+                  }}
+                >
+                  Save changes
+                </Button>
+              </div>
+            </Modal>
+          )}
+        </div>
+      )}
+      {(ai || view === 'Business Settings') && (
+        <form
+          className="panel pad stack"
+          onSubmit={(e) => {
+            e.preventDefault()
+            act(
+              ai
+                ? { ...d, op: 'ai' }
+                : {
+                    ...d,
+                    op: 'business',
+                    fee: Math.round(d.fee * 100),
+                    freeAbove: Math.round(d.freeAbove * 100),
+                  },
+            )
+          }}
+        >
+          <Fields
+            d={d}
+            set={set}
+            list={
+              ai
+                ? aiFields
+                : [
+                    ['name', 'Store name'],
+                    ['currency', 'Currency (ISO code)'],
+                    ['info', 'Business description and contact information', 'textarea'],
+                    ['fee', 'Delivery fee', 'number'],
+                    ['freeAbove', 'Free delivery threshold (0 disables)', 'number'],
+                    ['pickup', 'Offer pickup', 'checkbox'],
+                  ]
+            }
+          />
+          <div>
+            <Button disabled={pending}>Save changes</Button>
+          </div>
+        </form>
+      )}
+      {docs && (
+        <div className="panel">
+          <Table
+            headers={['Document', 'Type', 'Status', '']}
+            rows={s.knowledge_documents.map((k) => ({
+              cells: [
+                k.title,
+                k.type,
+                <Badge>{k.status}</Badge>,
+                <button className="link" onClick={() => R(k)}>
+                  Edit
+                </button>,
+              ],
+            }))}
+          />
+          {row && (
+            <Modal title="Knowledge document" close={close}>
+              <div className="stack">
+                <Fields
+                  d={row}
+                  set={R}
+                  list={[
+                    ['title', 'Title'],
+                    [
+                      'type',
+                      'Type',
+                      [
+                        'FAQ',
+                        'Returns',
+                        'Refunds',
+                        'Delivery',
+                        'Payment',
+                        'Warranty',
+                        'Size guide',
+                        'Hours',
+                        'Contact',
+                        'Custom',
+                      ],
+                    ],
+                    ['text', 'Content', 'textarea'],
+                  ]}
+                />
+                <label>
+                  Or upload a searchable PDF (3 MB)
+                  <input
+                    type="file"
+                    accept="application/pdf"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0]
+                      if (file && file.size <= 3000000)
+                        R({ ...row, pdf: await read(file), title: row.title || file.name })
+                      else alert('Use a PDF under 3 MB')
+                    }}
+                  />
+                </label>
+                <div className="row">
+                  <Button disabled={pending} onClick={() => submit({ ...row, op: 'document' })}>
+                    {pending ? 'Indexing…' : 'Save and index'}
+                  </Button>
+                  {row.id && (
+                    <Button
+                      variant="danger"
+                      onClick={() =>
+                        confirm('Delete document?') && submit({ op: 'delete', id: row.id })
+                      }
+                    >
+                      Delete
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </Modal>
+          )}
+        </div>
+      )}
+      {view === 'Integrations' && (
+        <div className="grid2">
+          <div className="panel pad stack">
+            <h2 className="inline">
+              <Send />
+              Telegram <Badge>{s.bot?.status || 'Available'}</Badge>
+            </h2>
+            {s.bot && (
+              <p>
+                @{s.bot.username} · Last interaction {s.bot.last ? date(s.bot.last) : 'none'}{' '}
+                {s.bot.error && '· Error ' + date(s.bot.error)}
+              </p>
+            )}
+            <Field d={d} set={set} k="token" label="BotFather API token" type="password" />
+            <div className="flex gap-2 flex-wrap">
+              {(s.bot ? ['connect', 'test', 'disconnect'] : ['connect']).map((mode) => (
+                <Button
+                  key={mode}
+                  disabled={pending}
+                  variant={mode === 'connect' ? 'default' : 'outline'}
+                  onClick={async () => {
+                    if (mode === 'disconnect' && !confirm('Disconnect Telegram?')) return
+                    if (
+                      await act(
+                        { op: 'bot', mode, token: d.token || '' },
+                        mode === 'test' ? 'Connection verified' : 'Updated',
+                      )
+                    )
+                      set({ ...d, token: '' })
+                  }}
+                >
+                  {mode === 'connect'
+                    ? s.bot
+                      ? 'Reconnect'
+                      : 'Connect bot'
+                    : mode === 'test'
+                      ? 'Test'
+                      : 'Disconnect'}
+                </Button>
+              ))}
+            </div>
+          </div>
+          {['WhatsApp', 'Instagram', 'Messenger'].map((name) => (
+            <div className="panel pad" key={name}>
+              <h2 className="inline">
+                <Plug />
+                {name}
+              </h2>
+              <p>Coming soon</p>
+            </div>
+          ))}
+        </div>
+      )}
+      {view === 'Token Usage' && (
+        <>
+          {s.balance < 5000 && (
+            <p className="error pad">Low balance. Contact your platform administrator.</p>
+          )}
+          <div className="panel summary">
+            {Object.entries({
+              Remaining: s.balance,
+              Allocated: s.allocated,
+              Today: daily.at(-1)?.Tokens,
+              'This month': total(usage.filter((u) => u.date.startsWith(iso.slice(0, 7)))),
+              'Estimated USD': cost.toFixed(5),
+              'Estimated LKR': (cost * s.pricing.exchange).toFixed(2),
+            }).map(([k, v]: any) => (
+              <div key={k}>
+                {k}
+                <b>{v}</b>
+              </div>
+            ))}
+          </div>
+          <div className="panel pad stack">
+            <h2>Daily tokens</h2>
+            <div className="plot">
+              <Chart data={daily} field="Tokens" previous={false} />
+            </div>
+          </div>
+          <div className="panel">
+            <h2 className="heading">Model requests</h2>
+            <Table
+              headers={[
+                'Time',
+                'Model',
+                'Status',
+                'Input',
+                'Cached',
+                'Output',
+                'Reasoning',
+                'Total',
+                'USD',
+              ]}
+              rows={usage.map((u) => ({
+                cells: [
+                  new Date(u.date).toLocaleString(),
+                  u.model,
+                  u.status,
+                  u.input,
+                  u.cached,
+                  u.output,
+                  u.reasoning,
+                  u.total,
+                  u.cost?.toFixed(6),
+                ],
+              }))}
+            />
+          </div>
+          <div className="panel">
+            <h2 className="heading">Token ledger</h2>
+            <Table
+              headers={['Time', 'Type', 'Reference', 'Amount']}
+              rows={s.token_ledger
+                .sort(byDate)
+                .map((l) => ({
+                  cells: [
+                    new Date(l.date).toLocaleString(),
+                    l.reason || 'Allocation',
+                    l.request || '—',
+                    l.amount,
+                  ],
+                }))}
+            />
+          </div>
+        </>
+      )}
+    </>
+  )
+}

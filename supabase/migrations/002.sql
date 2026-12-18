@@ -1,0 +1,6 @@
+-- Server-mediated access only. No direct PostgREST access, even for authenticated sellers.
+revoke all on public.stores, public.profiles, public.store_members, public.sessions, public.model_pricing, public.audit_logs, public.limits, public.files, public.categories, public.products, public.product_options, public.product_option_values, public.product_variants, public.product_images, public.inventory_transactions, public.customers, public.channel_connections, public.conversations, public.messages, public.callback_actions, public.carts, public.cart_items, public.checkout_sessions, public.orders, public.order_items, public.payments, public.knowledge_documents, public.knowledge_chunks, public.embeddings, public.ai_settings, public.token_allocations, public.token_usage, public.token_ledger, public.webhook_events, public.background_jobs, public.records from anon, authenticated;
+insert into storage.buckets (id,name,public,file_size_limit,allowed_mime_types)
+values ('relay-private','relay-private',false,4194304,array['image/webp']) on conflict do nothing;
+create policy relay_server_only on storage.objects as restrictive for all to anon,authenticated
+using (bucket_id <> 'relay-private') with check (bucket_id <> 'relay-private');

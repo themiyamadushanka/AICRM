@@ -1,0 +1,74 @@
+import { test, expect } from '@playwright/test'
+test('seller can create a category and product, browse, and reset the playground', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await expect(page.getByText('Total revenue')).toBeVisible()
+  await page.getByLabel('Date range').selectOption('7')
+  await page.getByRole('link', { name: 'Categories' }).click()
+  await page.getByText('Add category').click()
+  await page.getByLabel('Name', { exact: true }).fill('Woollens')
+  await page.getByText('Save category').click()
+  await expect(page.getByText('Woollens')).toBeVisible()
+  await page.getByRole('link', { name: 'Products', exact: true }).click()
+  await page.getByText('Add product').click()
+  await page.getByLabel('Name', { exact: true }).fill('Wool cap')
+  await page
+    .getByRole('dialog')
+    .getByRole('combobox', { name: 'Category' })
+    .selectOption({ label: 'Woollens' })
+  await page.getByLabel('Base price').fill('100')
+  await page.getByLabel('Variant SKU').fill('CAP-1')
+  await page.getByLabel('Quantity').fill('4')
+  await page.getByText('Save product').click()
+  await expect(page.getByText('Wool cap')).toBeVisible()
+  await page.getByRole('link', { name: 'AI Playground' }).click()
+  await page.getByText('Say hello').click()
+  await page.getByText('Browse categories').click()
+  await page.getByText('Woollens').click()
+  await page.getByText('Add to cart').click()
+  await expect(page.getByText(/Subtotal/)).toBeVisible()
+  await page.getByText('Reset', { exact: true }).click()
+  await expect(page.getByText('Say hello')).toBeVisible()
+})
+test('mobile pages fit and themes switch', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  for (const path of [
+    'overview',
+    'inventory',
+    'orders',
+    'conversations',
+    'knowledge-base',
+    'ai-settings',
+    'token-usage',
+    'integrations',
+    'business-settings',
+  ]) {
+    await page.goto('/' + path)
+    await expect(page.locator('article h1')).toBeVisible()
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+      path,
+    ).toBeLessThanOrEqual(390)
+  }
+  await page.getByTitle('Change theme').click()
+  await expect(page.locator('html')).toHaveClass('dark')
+})
+test('admin access and seller provisioning', async ({ page }) => {
+  await page.goto('/')
+  await page.getByTitle('Account', { exact: true }).click()
+  await page.getByText('Sign out').click()
+  await page.getByLabel('Username').fill('owner')
+  await page.getByLabel('Password').fill('Example-12345')
+  await page.getByRole('button', { name: 'Sign in' }).click()
+  await page.getByRole('link', { name: 'Create Seller' }).click()
+  for (const [label, value] of [
+    ['Business name', 'New store'],
+    ['Username', 'newstore'],
+    ['Email', 'newstore@example.test'],
+    ['Temporary password', 'Sample-pass000'],
+  ])
+    await page.getByLabel(label).fill(value)
+  await page.getByRole('button', { name: 'Create seller' }).click()
+  await expect(page.getByText('New store', { exact: true })).toBeVisible()
+})
