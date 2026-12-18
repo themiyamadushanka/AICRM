@@ -342,7 +342,7 @@ it('keeps ordinary replies conversational and resolves model placeholders from t
     (s) => {
       const t = s.conversations.find((t) => t.channel === 'play')
       const v = s.product_variants.find((v) => v.colour === 'Red')
-      const [chat] = answer(s, t, 'thanks', '', { intent: 'chat', answer: 'Happy to help!' })
+      const [chat] = answer(s, t, 'can you help me', '', { intent: 'chat', answer: 'Happy to help!' })
       expect(chat).toMatchObject({ text: 'Happy to help!', buttons: [] })
       const [result] = answer(s, t, 'red shirt', '', {
         intent: 'search',
@@ -352,6 +352,20 @@ it('keeps ordinary replies conversational and resolves model placeholders from t
       expect(result.text).toContain('I’d suggest Oversized T-shirt')
       expect(result.text).toContain('LKR')
       expect(result.buttons).toEqual([])
+    },
+    false,
+  )
+})
+it('asks about preferences instead of listing arbitrary recommendations', async () => {
+  const { answer } = await import('../server/ai/graph/index.js')
+  await store(
+    key,
+    (s) => {
+      const t = s.conversations.find((t) => t.channel === 'play')
+      const replies = answer(s, t, 'suggest a gift', '', { intent: 'recommend' })
+      expect(replies).toHaveLength(1)
+      expect(replies[0].buttons).toEqual([])
+      expect(replies[0].text).toContain('?')
     },
     false,
   )

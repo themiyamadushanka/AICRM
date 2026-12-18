@@ -32,7 +32,7 @@ function route(text: string, action: string, active: boolean) {
   if (action) return 'direct'
   if (
     active ||
-    /^(hi|hey|hello|start|cart|checkout|track|help|support|menu|shop|categories|orders|confirm order|cancel checkout|edit details|browse categories|view cart|clear cart|new arrivals|special offers|track order|contact support|continue shopping)$|^(add |give me |change |remove |clear |delete |show my cart|cancel (my )?order|compare|set quantity)/i.test(
+    /^(hi|hey|hello|thanks|thank you|ty|start|cart|checkout|track|help|support|menu|shop|categories|orders|confirm order|cancel checkout|edit details|browse categories|view cart|clear cart|new arrivals|special offers|track order|contact support|continue shopping)$|^(add |give me |change |remove |clear |delete |show my cart|cancel (my )?order|compare|set quantity)/i.test(
       norm(text),
     )
   )
@@ -113,12 +113,20 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   if (/^((track|where is|status of)( my)?( order)?|orders)$/.test(q) || ai.intent === 'track') {
     const o = run('get_order_status')
     return say(
-      o ? o.ref + ' · ' + o.status + ' · ' + (o.paid ? 'Paid' : 'Unpaid') : 'No orders yet.',
-      menu,
+      o
+        ? 'Your order ' +
+            o.ref +
+            ' is ' +
+            o.status.toLowerCase() +
+            '. Payment is ' +
+            (o.paid ? 'complete.' : 'pending.')
+        : 'You don’t have any orders yet.',
     )
   }
   if (/^(hi|hey|hello|start|menu|ayubowan)$/.test(q) || /^(ආයුබෝවන්|வணக்கம்)/u.test(raw))
     return say(settings.greeting || 'Hi! What are you looking for today?', q === 'menu' ? menu : [])
+  if (/^(thanks|thank you|thanks a lot|thank you so much|ty)$/.test(q))
+    return say('You’re welcome!')
   if (ai.intent === 'chat' && natural && !/[{}]/.test(natural)) return say(natural)
   if (
     /^(browse categories|shop|categories|continue shopping|i don t know what to buy)$/.test(q) ||
@@ -383,6 +391,21 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     if (selected && q.includes('cheaper')) found = found.filter((v) => price(v) < price(selected))
     if (/cheaper|recommend|gift/.test(q) || ai.intent === 'recommend')
       found = found.filter((v) => v.stock).sort((a, b) => price(a) - price(b))
+  }
+  if (
+    !action &&
+    !adding &&
+    !compare &&
+    !/\b(all|options|colours|colors|sizes|browse|list)\b/.test(q) &&
+    found.length > 1
+  ) {
+    const pick = found.find((v) => v.id === ai.picked)
+    if (pick) found = [pick]
+    else if (ai.intent === 'recommend' || /recommend|suggest|gift/.test(q)) {
+      return say(
+        'What kind of item do you have in mind, and roughly how much would you like to spend?',
+      )
+    }
   }
   if (!found.length)
     return say(
