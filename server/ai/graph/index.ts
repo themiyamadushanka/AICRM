@@ -30,10 +30,10 @@ const norm = (s: string) =>
 const has = (text: string, v: string) =>
   !!v && (' ' + norm(text) + ' ').includes(' ' + norm(v) + ' ')
 function route(text: string, action: string, active: boolean) {
-  if (action) return 'direct'
+  if (action || /^(ආයුබෝවන්|வணக்கம்)$/u.test(text.trim())) return 'direct'
   if (
     active ||
-    /^(hi|hey|hello|thanks|thank you|ty|start|cart|checkout|track|help|support|menu|shop|categories|orders|confirm order|cancel checkout|edit details|browse categories|view cart|clear cart|new arrivals|special offers|track order|contact support|continue shopping)$|^(add |give me |change |remove |clear |delete |show my cart|cancel (my )?order|compare|set quantity)/i.test(
+    /^(hi|hey|hello|ayubowan|thanks|thank you|thanks a lot|thank you so much|ty|start|cart|checkout|track|help|support|menu|shop|categories|orders|confirm order|cancel checkout|edit details|browse categories|view cart|clear cart|new arrivals|special offers|track order|contact support|continue shopping)$|^(add |give me |change |remove |clear |delete |show my cart|cancel (my )?order|compare|set quantity)/i.test(
       norm(text),
     )
   )
@@ -476,75 +476,78 @@ const State = Annotation.Root({
 })
 const graph = new StateGraph(State)
   .addNode('model', async ({ ctx }) => ({
-    ai: await timed('nodeModel', () => assist(ctx.key, ctx.thread, ctx.text)).catch((error) => {
-      console.warn('Assistant fallback', error?.code || 'unavailable')
-      return { unavailable: true }
-    }),
+    ai: await timed('nodeModel', () => assist(ctx.key, ctx.thread, ctx.text, ctx.lookup)).catch(
+      (error) => {
+        console.warn('Assistant fallback', error?.code || 'unavailable')
+        return { unavailable: true }
+      },
+    ),
   }))
   .addNode('respond', async ({ ctx, ai }) => ({
     result: await timed('nodeRespond', () =>
-      store(ctx.key, (s) => {
-        const t = get(s.conversations, ctx.thread)
-        if (
-          t.paused ||
-          t.revision !== ctx.revision ||
-          (s.ai_settings[0]?.enabled === false && t.channel !== 'play')
-        )
-          return []
-        let result: Reply[]
-        const before = structuredClone({
-          cart_items: s.cart_items,
-          carts: s.carts,
-          checkout_sessions: s.checkout_sessions,
-          orders: s.orders,
-          order_items: s.order_items,
-          payments: s.payments,
-          product_variants: s.product_variants,
-          inventory_transactions: s.inventory_transactions,
-        })
-        try {
-          result = answer(s, t, ctx.text, ctx.action, ai)
-        } catch (error: any) {
-          if (![400, 404].includes(error.status) && !(error instanceof z.ZodError)) throw error
-          Object.assign(s, before)
-          result = [
-            {
-              text:
-                error.status === 400
-                  ? error.message
-                  : 'That selection is no longer available. Please choose again.',
-              buttons: [btn('View cart'), btn('Browse categories')],
-              images: [],
-            },
-          ]
-        }
-        for (const r of result)
-          add(s.messages, { thread: t.id, role: 'assistant', private: ctx.active, ...r })
-        t.last = now()
-        t.intent =
-          ai?.intent ||
-          norm(ctx.action || ctx.text)
-            .split(' ')[0]
-            .slice(0, 32)
-        t.summary = result.map((r) => r.text.slice(0, 100)).join(' ')
-        if (ctx.event) {
-          const job = get(s.background_jobs, ctx.event)
-          job.revision = ctx.revision
-          job.replies = result
-          job.stage = 'sending'
-        }
-        return result
-      }),
+      store(
+        ctx.key,
+        (s) => {
+          const t = get(s.conversations, ctx.thread)
+          if (
+            t.paused ||
+            t.revision !== ctx.revision ||
+            (s.ai_settings[0]?.enabled === false && t.channel !== 'play')
+          )
+            return []
+          let result: Reply[]
+          const before = structuredClone({
+            cart_items: s.cart_items,
+            carts: s.carts,
+            checkout_sessions: s.checkout_sessions,
+            orders: s.orders,
+            order_items: s.order_items,
+            payments: s.payments,
+            product_variants: s.product_variants,
+            inventory_transactions: s.inventory_transactions,
+          })
+          try {
+            result = answer(s, t, ctx.text, ctx.action, ai)
+          } catch (error: any) {
+            if (![400, 404].includes(error.status) && !(error instanceof z.ZodError)) throw error
+            Object.assign(s, before)
+            result = [
+              {
+                text:
+                  error.status === 400
+                    ? error.message
+                    : 'That selection is no longer available. Please choose again.',
+                buttons: [btn('View cart'), btn('Browse categories')],
+                images: [],
+              },
+            ]
+          }
+          for (const r of result)
+            add(s.messages, { thread: t.id, role: 'assistant', private: ctx.active, ...r })
+          t.last = now()
+          t.intent =
+            ai?.intent ||
+            norm(ctx.action || ctx.text)
+              .split(' ')[0]
+              .slice(0, 32)
+          t.summary = result.map((r) => r.text.slice(0, 100)).join(' ')
+          if (ctx.event) {
+            const job = get(s.background_jobs, ctx.event)
+            job.revision = ctx.revision
+            job.replies = result
+            job.stage = 'sending'
+          }
+          return result
+        },
+        true,
+        { event: ctx.event },
+      ),
     ),
   }))
   .addConditionalEdges(
     START,
     ({ ctx }) =>
-      timed('route', async () =>
-        route(ctx.text, ctx.action, ctx.active) === 'direct'
-          ? ('respond' as const)
-          : ('model' as const),
-      ),
+      timed('route', async () => (!requiresModel(ctx) ? ('respond' as const) : ('model' as const))),
     ['model', 'respond'],
   )
   .addEdge('model', 'respond')
@@ -559,46 +562,74 @@ export async function converse(
   profile: any = {},
   event = '',
 ) {
-  const ctx = await store(key, (s) => {
-    let customer = s.customers.find((x) => x.channel === channel && x.external === external)
-    if (!customer)
-      customer = add(s.customers, {
-        external,
-        channel,
-        name: profile.name || 'Visitor',
-        username: profile.username,
-      })
-    customer.last = now()
-    const t =
-      s.conversations.find((x) => x.customer === customer.id) ??
-      add(s.conversations, { customer: customer.id, channel })
-    if (channel === 'play') t.paused = false
-    if (event) {
-      const j = get(s.background_jobs, event)
-      if (j.ctx) return j.ctx
-    }
-    t.last = now()
-    t.unread = channel !== 'play'
-    t.revision = id()
-    const active = s.checkout_sessions.find(
-      (x) => x.cart === s.carts.find((c) => c.customer === customer.id)?.id,
-    )?.active
-    add(s.messages, { thread: t.id, text, role: 'customer', private: !!active })
-    if (event) get(s.background_jobs, event).thread = t.id
-    const context = {
-      key,
+  const ctx = await store(key, (s) =>
+    prepare(s, key, channel, external, text, action, profile, event),
+  )
+  return respond(ctx)
+}
+export function requiresModel(ctx: any) {
+  return !ctx.paused && !ctx.exactProduct && route(ctx.text, ctx.action, ctx.active) === 'model'
+}
+export function prepare(
+  s: Store,
+  key: string,
+  channel: string,
+  external: string,
+  text: string,
+  action = '',
+  profile: any = {},
+  event = '',
+) {
+  let customer = s.customers.find((x) => x.channel === channel && x.external === external)
+  if (!customer)
+    customer = add(s.customers, {
+      external,
       channel,
-      thread: t.id,
-      revision: t.revision,
-      text,
-      action,
-      event,
-      active,
-      paused: t.paused || (channel !== 'play' && s.ai_settings[0]?.enabled === false),
-    }
-    if (event) get(s.background_jobs, event).ctx = context
-    return context
-  })
+      name: profile.name || 'Visitor',
+      username: profile.username,
+    })
+  customer.last = now()
+  const t =
+    s.conversations.find((x) => x.customer === customer.id) ??
+    add(s.conversations, { customer: customer.id, channel })
+  if (channel === 'play') t.paused = false
+  if (event) {
+    const j = get(s.background_jobs, event)
+    if (j.ctx) return j.ctx
+  }
+  t.last = now()
+  t.unread = channel !== 'play'
+  t.revision = id()
+  const active = s.checkout_sessions.find(
+    (x) => x.cart === s.carts.find((c) => c.customer === customer.id)?.id,
+  )?.active
+  add(s.messages, { thread: t.id, text, role: 'customer', private: !!active })
+  if (event) get(s.background_jobs, event).thread = t.id
+  const context = {
+    key,
+    channel,
+    thread: t.id,
+    revision: t.revision,
+    text,
+    action,
+    event,
+    active,
+    exactProduct: s.products.some(
+      (p) =>
+        norm(p.name) === norm(text) &&
+        norm(text).length > 2 &&
+        s.product_variants.some((v) => v.product === p.id && available(s, v)),
+    ),
+    lookup: {
+      docs: s.knowledge_chunks.length > 0,
+      products: s.product_variants.filter((v) => available(s, v)).length > 8,
+    },
+    paused: t.paused || (channel !== 'play' && s.ai_settings[0]?.enabled === false),
+  }
+  if (event) get(s.background_jobs, event).ctx = context
+  return context
+}
+export async function respond(ctx: any) {
   if (ctx.paused) return []
   return (await graph.invoke({ ctx }, { recursionLimit: 5 })).result
 }

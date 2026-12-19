@@ -68,6 +68,7 @@ export function store<T = any>(
   key: string,
   fn: (s: Store, q: Query) => Promise<T> | T,
   write = true,
+  chat?: { event: string; history?: string },
 ): Promise<T> {
   return transaction(async (q) => {
     const [s] = await q('select * from stores where id=$1' + (write ? ' for update' : ''), [key])
@@ -75,19 +76,48 @@ export function store<T = any>(
     for (const k of ['balance', 'allocated', 'monthly']) s[k] = Number(s[k])
     const old = new Map<string, string>()
     for (const t of tables) s[t] = []
-    for (const { kind, id, data } of await q(
-      "select kind,id,data from records where store_id=$1 and kind <> 'embeddings' order by data->>'date',id",
-      [key],
-    )) {
+    // Chat writes append to these logs. Load only this job and the public context
+    // needed by the model. Rows outside this snapshot never enter the delete set.
+    const rows = chat
+      ? await q(
+          `select kind,id,data from records where store_id=$1
+      and kind not in ('embeddings','messages','inventory_transactions','webhook_events','token_ledger','knowledge_documents','token_allocations')
+      and (kind <> 'background_jobs' or id=$2)
+      union all
+      (select 'messages',id,data from messages where store_id=$1 and thread_id=$3
+        and coalesce(data->>'private','false')='false' and data->>'role'<>'seller'
+        order by data->>'date' desc,id desc limit 4)`,
+          [key, chat.event, chat.history ?? null],
+        )
+      : await q(
+          "select kind,id,data from records where store_id=$1 and kind <> 'embeddings' order by data->>'date',id",
+          [key],
+        )
+    if (chat)
+      rows.sort(
+        (a, b) =>
+          String(a.data.date).localeCompare(String(b.data.date)) || a.id.localeCompare(b.id),
+      )
+    const values = () => [
+      key,
+      s.name,
+      JSON.stringify(s.settings),
+      s.balance,
+      s.allocated,
+      s.monthly,
+    ]
+    const previous = values()
+    for (const { kind, id, data } of rows) {
       s[kind].push(data)
       old.set(kind + ':' + id, JSON.stringify(data))
     }
     const result = await fn(s, q)
     if (write) {
-      await q(
-        'update stores set name=$2,settings=$3::text::jsonb,balance=$4,allocated=$5,monthly=$6 where id=$1',
-        [key, s.name, JSON.stringify(s.settings), s.balance, s.allocated, s.monthly],
-      )
+      if (values().some((v, i) => v !== previous[i]))
+        await q(
+          'update stores set name=$2,settings=$3::text::jsonb,balance=$4,allocated=$5,monthly=$6 where id=$1',
+          values(),
+        )
       for (const t of tables)
         for (const row of s[t]) {
           const k = t + ':' + row.id,

@@ -163,8 +163,14 @@ it('routes Telegram messages, switches images, compares, checks out and rejects 
   const hello = await send('hi')
   expect(hello.text).toBe('Hi Ana!')
   expect(hello.buttons).toEqual([])
+  expect(outbound.filter((x) => x.action === 'typing')).toHaveLength(0)
   const red = await send('Show me red T-shirts'),
     black = await send('Show me the black version')
+  expect(outbound.filter((x) => x.action === 'typing')).toHaveLength(2)
+  const timings = await store(key, (s) => s.background_jobs.map((j) => j.perf), false)
+  expect(timings.map((t) => t.azureCalls.length)).toEqual([0, 1, 1])
+  expect(timings[1].reasoning).toBe(20)
+  expect(timings[1].productSearch).toBeUndefined()
   expect(red.text).toContain('Red')
   expect(red.buttons).toEqual([])
   expect(black.text).toContain('Black')
@@ -342,7 +348,10 @@ it('keeps ordinary replies conversational and resolves model placeholders from t
     (s) => {
       const t = s.conversations.find((t) => t.channel === 'play')
       const v = s.product_variants.find((v) => v.colour === 'Red')
-      const [chat] = answer(s, t, 'can you help me', '', { intent: 'chat', answer: 'Happy to help!' })
+      const [chat] = answer(s, t, 'can you help me', '', {
+        intent: 'chat',
+        answer: 'Happy to help!',
+      })
       expect(chat).toMatchObject({ text: 'Happy to help!', buttons: [] })
       const [result] = answer(s, t, 'red shirt', '', {
         intent: 'search',
