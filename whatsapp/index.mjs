@@ -12,7 +12,7 @@ import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promise
 import { hasSessionCredentials, sessionDirectory } from './session.mjs'
 const { STORE_ID, WORKER_KEY } = process.env
 const log = (event, details = {}) =>
-  console.info(JSON.stringify({ event, ...details, at: new Date().toISOString() }))
+  console.info('[wa] ' + JSON.stringify({ event, ...details, at: new Date().toISOString() }))
 log('whatsapp.worker.config', {
   storeIdConfigured: !!STORE_ID,
   workerKeyConfigured: !!WORKER_KEY,
@@ -65,14 +65,30 @@ async function handle(sock, m) {
     Number(m.messageTimestamp) < Date.now() / 1000 - 120
   )
     return
-  const from = phone(jid) || (jid.endsWith('@lid') ? phone(m.key.remoteJidAlt) : null)
-  if (!from) return
+  let from = phone(jidNormalizedUser(jid))
+  if (!from && jid.endsWith('@lid')) {
+    from = phone(jidNormalizedUser(m.key.remoteJidAlt || ''))
+    if (!from) {
+      const mapped = await sock.signalRepository?.lidMapping?.getPNForLID?.(jid)
+      from = phone(jidNormalizedUser(mapped || ''))
+    }
+  }
+  if (!from) {
+    log('whatsapp.message.skipped', { reason: 'unresolved_sender', lid: jid.endsWith('@lid') })
+    return
+  }
   const bot = phone(jidNormalizedUser(sock.user?.id))
   const cfg = await status()
-  if (!cfg.allowed.includes(from) || cfg.number !== bot) return
+  if (!cfg.allowed.includes(from) || cfg.number !== bot) {
+    log('whatsapp.message.skipped', { reason: cfg.number !== bot ? 'bot_number_mismatch' : 'sender_not_allowed' })
+    return
+  }
   const choice = getInteractiveResponse(m)?.id
   const text = m.message.conversation || m.message.extendedTextMessage?.text
-  if (!choice && !text) return
+  if (!choice && !text) {
+    log('whatsapp.message.skipped', { reason: 'unsupported_content' })
+    return
+  }
   log('whatsapp.message.received', { interactive: !!choice, hasText: !!text })
   const processingStarted = Date.now()
   const { replies } = await api({ bot, from, id: m.key.id, text, choice })
@@ -242,6 +258,7 @@ async function connect(config) {
     })
   })
   sock.ev.on('messages.upsert', ({ messages, type }) => {
+    log('whatsapp.message.upsert', { type, ready, count: messages.length })
     if (!ready || type !== 'notify') return
     for (const m of messages)
       queue = queue
@@ -305,6 +322,7 @@ async function connect(config) {
           clearInterval(timer)
           await credentialWrites
           const disconnectCode = u.lastDisconnect?.error?.output?.statusCode
+          log('whatsapp.connection.disconnect', { disconnectCode, restartRequired: disconnectCode === DisconnectReason.restartRequired })
           if (disconnectCode === DisconnectReason.loggedOut) {
             revokedSession = true
             await rename(dir, dir + '-revoked-' + Date.now())
