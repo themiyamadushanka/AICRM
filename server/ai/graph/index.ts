@@ -43,8 +43,45 @@ const norm = (s: string) =>
     .trim()
 const has = (text: string, v: string) =>
   !!v && (' ' + norm(text) + ' ').includes(' ' + norm(v) + ' ')
+// Resolve broad browsing requests without handing a partial catalog to the model.
+function browse(s: Store, text: string, active: boolean) {
+  const q = norm(text)
+  const subject = q
+    .replace(
+      /^(?:(?:please|pls|can you|could you|can i|i want to|i d like to|show|send|me|see|view|browse|list|open|the|your|all|available|our|a) )+/,
+      '',
+    )
+    .replace(/ (?:please|pls)$/, '')
+  if (
+    /^(?:products? |items? )?(?:cat[aeo]l[oa]g(?:ue)?s?|cat[aeo]g[oa](?:r|t)(?:y|ies)|categories|category|catogaties|product list|price list|products|items)$/.test(
+      subject,
+    ) ||
+    /^(?:what (?:products|items|categories) (?:do you have|are available)|what do you sell|what s available)$/.test(
+      q,
+    )
+  )
+    return 'Browse categories'
+  if (
+    active ||
+    !subject ||
+    /^(cart|checkout|menu|shop|orders|help|support|track|new arrivals|special offers|hi|hello|start)$/.test(
+      q,
+    )
+  )
+    return ''
+  if (/^(new arrivals|latest products|new products)$/.test(subject)) return 'New arrivals'
+  if (/^(special offers|discounts|offers)$/.test(subject)) return 'Special offers'
+  const category = s.categories.find((c) => c.active && norm(c.name) === subject)
+  return category ? 'cat:' + category.id : ''
+}
+function editField(q: string) {
+  const m = q.match(
+    /^(?:(?:please|can i|i want to) )?(?:change|edit|update|new|different|use a different) (?:my |the )?(?:(?:shipping|delivery) )?(address|payment(?: method)?)$/,
+  )
+  return m ? (m[1] === 'address' ? 'address' : 'payment') : ''
+}
 function route(text: string, action: string, active: boolean) {
-  if (action || /^(ආයුබෝවන්|வணக்கம்)$/u.test(text.trim())) return 'direct'
+  if (action || editField(norm(text)) || /^(ආයුබෝවන්|வணக்கம்)$/u.test(text.trim())) return 'direct'
   if (
     active ||
     /^(hi|hey|hello|ayubowan|thanks|thank you|thanks a lot|thank you so much|ty|start|cart|checkout|track|help|support|menu|shop|categories|orders|confirm order|cancel checkout|edit details|browse categories|view cart|clear cart|new arrivals|special offers|track order|contact support|continue shopping)$|^(add |give me |change |remove |clear |delete |show my cart|cancel (my )?order|compare|set quantity)/i.test(
@@ -57,6 +94,7 @@ function route(text: string, action: string, active: boolean) {
 export function answer(s: Store, t: any, text: string, action = '', ai: any = {}): Reply[] {
   const { run, checkout: c, lines } = commerce(s, t, t.channel === 'play'),
     settings = s.ai_settings[0] || {}
+  if (!action) action = browse(s, text, !!c.active)
   const raw = action || text.trim(),
     q = norm(raw),
     currency = s.settings.currency || 'LKR',
@@ -164,14 +202,24 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     return say('You’re welcome!')
   if (ai.intent === 'chat' && natural && !/[{}]/.test(natural)) return say(natural)
   if (
+    action.startsWith('categories:') ||
     /^(browse categories|shop|categories|continue shopping|i don t know what to buy)$/.test(q) ||
     ai.intent === 'categories'
   ) {
+    c.active = false
+    delete c.confirmation
+    delete c.snapshot
+    delete c.editing
     const cats = run('list_categories')
+    const page = action.startsWith('categories:')
+      ? Math.max(0, Math.min(Number(action.split(':')[1]) || 0, Math.ceil(cats.length / 20) - 1))
+      : 0
     return say(
       cats.length ? 'What would you like to explore?' : 'Browse our latest products.',
       [
-        ...cats.slice(0, 35).map((x) => btn(x.name, 'cat:' + x.id)),
+        ...cats.slice(page * 20, page * 20 + 20).map((x) => btn(x.name, 'cat:' + x.id)),
+        ...(page > 0 ? [btn('Previous', 'categories:' + (page - 1))] : []),
+        ...(cats.length > (page + 1) * 20 ? [btn('Next', 'categories:' + (page + 1))] : []),
         btn('New arrivals'),
         btn('View cart'),
       ],
@@ -183,6 +231,7 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   if (/^(view cart|show my cart|cart|edit cart)$/.test(q) || ai.intent === 'cart') {
     c.active = false
     delete c.confirmation
+    delete c.editing
     return cart()
   }
   if (/^clear (cart|everything|my cart)$/.test(q)) {
@@ -192,6 +241,7 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   if (q === 'cancel checkout') {
     c.active = false
     delete c.confirmation
+    delete c.editing
     return t.channel === 'play'
       ? cart('Checkout cancelled.\n')
       : say(
@@ -217,7 +267,13 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     else run('update_cart_quantity', { key, quantity })
     return cart('', 'cart', Number(current || 0))
   }
-  if (/^(remove|delete|change|set quantity)/.test(q)) {
+  const edit = editField(q)
+  if (edit && !c.active)
+    return say(
+      'You can change the address or payment at checkout. For a placed order, please contact the shop.',
+      [btn('View cart'), btn('Contact support')],
+    )
+  if (!edit && /^(remove|delete|change|set quantity)/.test(q)) {
     const [from, to] = q.split(' to ')
     const matches = lines().filter((l, n) => {
       const v = get(s.product_variants, l.variant)
@@ -276,13 +332,46 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
       return cart('Please update unavailable items.\n', 'error')
     if (q === 'edit details')
       for (const k of ['name', 'phone', 'address', 'payment', 'delivery']) delete c[k]
+    const cancel = [btn('Cancel checkout')]
+    const prompt = (text: string, buttons = cancel, share?: string) =>
+      say(text, buttons, [], share, 'checkout')
+    const payments = [btn('Cash on delivery'), btn('Manual payment')]
     const details: any = {}
-    if (!['checkout', 'edit details'].includes(q)) {
+    const reviewing = ['checkout', 'edit details', 'back to review'].includes(q)
+    const payment =
+      q === 'manual payment'
+        ? 'Manual payment'
+        : /^(cash on delivery|cod)$/.test(q)
+          ? 'Cash on delivery'
+          : ''
+    if (edit || (!reviewing && c.editing)) {
+      // Retain previous values until a valid replacement arrives. Revoke the
+      // old confirmation even if the customer goes back without making edits.
+      const field = edit || c.editing
+      const back = [btn('Back to review'), ...cancel]
+      if (
+        field === 'address' &&
+        !edit &&
+        raw.length >= 4 &&
+        raw.length <= 500 &&
+        !payment &&
+        !/^(yes|no|ok|okay|confirm|back|cancel|pickup|delivery)$/.test(q)
+      ) {
+        details.address = raw
+      } else if (field === 'payment' && !edit && payment) {
+        details.payment = payment
+      } else {
+        run('update_checkout_details', { details })
+        c.editing = field
+        return field === 'address'
+          ? prompt('What’s the new delivery address?', back)
+          : prompt('Which payment method would you like to use?', [...payments, ...back])
+      }
+    } else if (!reviewing) {
       if (['delivery', 'pickup'].includes(q) && (q === 'delivery' || s.settings.pickup))
         details.delivery = q === 'pickup' ? 'Pickup' : 'Delivery'
-      else if (['cash on delivery', 'manual payment'].includes(q))
-        details.payment = q === 'manual payment' ? 'Manual payment' : 'Cash on delivery'
-      else {
+      else if (payment) details.payment = payment
+      else if (!c.name || !c.phone) {
         const phone = raw.match(/\+?\d[\d ()-]{6,17}\d/)?.[0]
         if (phone) {
           details.phone = phone
@@ -290,39 +379,32 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
           if (a) details.name = a
           if (b) details.address = b
         } else if (!c.name && raw.length >= 2) details.name = raw.slice(0, 100)
-        else if (c.phone && raw.length >= 4) details.address = raw.slice(0, 500)
-      }
+      } else if (!c.address && raw.length >= 4) details.address = raw.slice(0, 500)
     }
     run('update_checkout_details', { details })
-    const cancel = [btn('Cancel checkout')]
-    const prompt = (text: string, buttons = cancel, share?: string) =>
-      say(text, buttons, [], share, 'checkout')
     if (!c.name) return prompt('What name should we use for delivery?', cancel)
     if (!c.phone) return prompt('What’s your phone number?', cancel, 'contact')
     if (!c.address) return prompt('What’s your delivery address?', cancel, 'location')
     if (!s.settings.pickup) c.delivery = 'Delivery'
     if (!c.delivery)
       return prompt('Choose a delivery method.', [btn('Delivery'), btn('Pickup'), ...cancel])
-    if (!c.payment)
-      return prompt('How would you like to pay?', [
-        btn('Cash on delivery'),
-        btn('Manual payment'),
-        ...cancel,
-      ])
+    if (!c.payment) return prompt('How would you like to pay?', [...payments, ...cancel])
     const x = run('prepare_order_summary')
     return say(
       [
         cart()[0].text,
         c.name,
         c.phone,
-        c.address,
+        'Address: ' + c.address,
         c.delivery + ' ' + money(x.fee),
-        c.payment,
+        'Payment: ' + c.payment,
         'Total ' + money(x.total),
-        'Confirm this order?',
+        translate('Are the address and payment method correct? Confirm or change them below.'),
       ].join('\n'),
       [
         btn('Confirm order', 'confirm:' + c.confirmation),
+        btn('Change address'),
+        btn('Change payment method'),
         btn('Edit details'),
         btn('Edit cart'),
         ...cancel,
@@ -633,7 +715,12 @@ const graph = new StateGraph(State)
             ]
           }
           for (const r of result)
-            add(s.messages, { thread: t.id, role: 'assistant', private: ctx.active, ...r })
+            add(s.messages, {
+              thread: t.id,
+              role: 'assistant',
+              private: !!ctx.active || r.view === 'summary',
+              ...r,
+            })
           t.last = now()
           t.intent =
             ai?.intent ||
@@ -685,7 +772,12 @@ export async function converse(
   return respond(ctx)
 }
 export function requiresModel(ctx: any) {
-  return !ctx.paused && !ctx.exactProduct && route(ctx.text, ctx.action, ctx.active) === 'model'
+  return (
+    !ctx.paused &&
+    !ctx.browsing &&
+    !ctx.exactProduct &&
+    route(ctx.text, ctx.action, ctx.active) === 'model'
+  )
 }
 export function prepare(
   s: Store,
@@ -731,6 +823,7 @@ export function prepare(
     action,
     event,
     active,
+    browsing: !action && !!browse(s, text, !!active),
     exactProduct: s.products.some(
       (p) =>
         norm(p.name) === norm(text) &&

@@ -12,6 +12,28 @@ const phrases = {
   'Continue shopping': ['තවත් බලන්න', 'தொடர்ந்து வாங்க', 'Thawa balanna'],
   'Confirm order': ['ඇණවුම තහවුරු කරන්න', 'ஆர்டரை உறுதிப்படுத்த', 'Order eka confirm karanna'],
   'Cancel checkout': ['අවලංගු කරන්න', 'ரத்து செய்ய', 'Cancel karanna'],
+  'Change address': ['ලිපිනය වෙනස් කරන්න', 'முகவரியை மாற்றவும்', 'Address eka wenas karanna'],
+  'Change payment method': [
+    'ගෙවීම් ක්‍රමය වෙනස් කරන්න',
+    'கட்டண முறையை மாற்றவும்',
+    'Payment method eka wenas karanna',
+  ],
+  'Back to review': ['නැවත ඇණවුම බලන්න', 'மீண்டும் சரிபார்க்கவும்', 'Order eka ayeth balanna'],
+  'What’s the new delivery address?': [
+    'නව බෙදාහැරීමේ ලිපිනය කුමක්ද?',
+    'புதிய விநியோக முகவரி என்ன?',
+    'Aluth delivery address eka mokakda?',
+  ],
+  'Which payment method would you like to use?': [
+    'ඔබ ගෙවීමට කැමති කෙසේද?',
+    'எப்படி பணம் செலுத்த விரும்புகிறீர்கள்?',
+    'Kohomada gewanne?',
+  ],
+  'Are the address and payment method correct? Confirm or change them below.': [
+    'ලිපිනය සහ ගෙවීම් ක්‍රමය නිවැරදිද? තහවුරු කරන්න හෝ වෙනස් කරන්න.',
+    'முகவரியும் கட்டண முறையும் சரியா? உறுதிப்படுத்தவும் அல்லது மாற்றவும்.',
+    'Address ekai payment method ekai harida? Confirm karanna nathnam wenas karanna.',
+  ],
   'Edit details': ['විස්තර වෙනස් කරන්න', 'விவரங்களை மாற்ற', 'Details wenas karanna'],
   'Edit cart': ['කරත්තය වෙනස් කරන්න', 'கூடையை மாற்ற', 'Cart eka wenas karanna'],
   'Cash on delivery': ['ලැබුණු පසු ගෙවන්න', 'பொருள் கிடைத்ததும் பணம் செலுத்த', 'Labunama gewanna'],

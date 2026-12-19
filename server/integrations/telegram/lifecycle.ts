@@ -23,6 +23,8 @@ export function plan(source: View, action: string, label: string, reply: Reply):
       action.startsWith('add:'))
       ? original.slice(0, (source.photo ? 1024 : 4096) - line.length - 2) + '\n\n' + line
       : line
+  if (source.kind === 'summary' && reply.view === 'summary')
+    return replace('UPDATE_IN_PLACE', reply)
   if (source.kind === 'checkout' && source.text === reply.text && !reply.share)
     return replace('UPDATE_IN_PLACE', reply)
   if (reply.view === 'error') {
@@ -38,7 +40,7 @@ export function plan(source: View, action: string, label: string, reply: Reply):
     return replace('FINALIZE', { ...reply, text })
   }
   if (
-    /^(plus:|minus:|remove:|cartpage:|page:|Clear cart$)/.test(action) ||
+    /^(plus:|minus:|remove:|cartpage:|categories:|page:|Clear cart$)/.test(action) ||
     (source.kind === 'cart' && reply.view === 'cart' && !action)
   )
     return replace('UPDATE_IN_PLACE', reply)
@@ -47,6 +49,9 @@ export function plan(source: View, action: string, label: string, reply: Reply):
     'View cart': "View cart selected. Here's your current shopping cart.",
     'Edit cart': 'Edit cart selected. You can change quantities below.',
     Checkout: 'Checkout selected.',
+    'Change address': 'Change address selected.',
+    'Change payment method': 'Change payment method selected.',
+    'Back to review': 'Previous details kept.',
     'Edit details': 'Edit details selected.',
     'Continue shopping': 'Continue shopping selected.',
     'Browse categories': 'Browse categories selected.',
@@ -63,12 +68,16 @@ export function plan(source: View, action: string, label: string, reply: Reply):
       source.kind === 'menu'
         ? reply.view === 'cart'
           ? "Here's your shopping cart."
-          : 'Request received.'
+          : reply.view === 'menu'
+            ? 'Browse categories selected.'
+            : 'Request received.'
         : reply.view === 'cart'
           ? 'Cart updated.'
           : source.kind === 'cart'
             ? 'Checkout selected.'
             : 'Details received.'
+  if (!action && source.kind === 'summary' && reply.view === 'checkout')
+    line = 'Review paused while you update your details.'
   if (label !== action && !action.includes(':') && action) line = selected
   return replace('TRANSITION', status(keep('✓ ' + line)))
 }

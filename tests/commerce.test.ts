@@ -44,6 +44,7 @@ let rejectOnce = ''
 const lastView = () =>
   calls.findLast(
     (c) =>
+      (c.method === 'editMessageReplyMarkup' && c.data.reply_markup.inline_keyboard.length > 0) ||
       (c.method.startsWith('send') && c.method !== 'sendChatAction') ||
       c.method === 'editMessageText' ||
       c.method === 'editMessageCaption',
@@ -97,7 +98,9 @@ beforeAll(async () => {
           }
         : data
     const id = payload.message_id ?? ++telegramId
-    calls.push({ method, data: payload, id })
+    const prior =
+      method === 'editMessageReplyMarkup' ? calls.findLast((c) => c.id === id)?.data : undefined
+    calls.push({ method, data: prior ? { ...prior, ...payload } : payload, id })
     if (rejectOnce === method) {
       rejectOnce = ''
       return Response.json({ ok: false }, { status: 503 })
@@ -245,6 +248,25 @@ it('routes Telegram messages, switches images, compares, checks out and rejects 
   expect(s.token_usage[0].reasoning).toBe(20)
   expect(s.token_ledger.length).toBe(5)
 }, 30000)
+it('recognizes catalogue typos and opens a typed category without model calls', async () => {
+  const callsBefore = modelRequests.length
+  for (const text of [
+    'Show me catogaties',
+    'Products catogary',
+    'catalogue',
+    'Please show me your catalog',
+    'show all products',
+    '/categories',
+  ]) {
+    const menu = await send(text)
+    expect(menu.view, text).toBe('menu')
+    expect(menu.buttons.some((b) => b.title === 'T-shirts' && b.action.startsWith('cat:'))).toBe(
+      true,
+    )
+  }
+  expect((await send('T-shirts')).text).toContain('Oversized T-shirt')
+  expect(modelRequests).toHaveLength(callsBefore)
+})
 it('isolates store records, media, operations and roles', async () => {
   const s = await ok('store')
   cookie = b
@@ -343,7 +365,39 @@ it('rejects ambiguous removal and invalidates an earlier checkout after a price 
   await send('add this one')
   const msg = await send('remove the t-shirt')
   expect(msg.text).toContain('Which item')
-  await send('checkout')
+  const oldSummary = await send('checkout')
+  expect(oldSummary.private).toBe(true)
+  expect(oldSummary.text).toContain('Address: 123 Main Road')
+  expect(oldSummary.text).toContain('Payment: Cash on delivery')
+  const click = async (title: string) => {
+    const b = lastView()
+      .data.reply_markup.inline_keyboard.flat()
+      .find((b) => b.text === title)
+    expect(b, title).toBeTruthy()
+    return send('', ++uid, b.callback_data)
+  }
+  const stale = lastView().data.reply_markup.inline_keyboard[0][0].callback_data
+  const callsBefore = modelRequests.length
+  expect((await click('Change address')).text).toContain('new delivery address')
+  await send('', ++uid, stale)
+  expect(calls.at(-1)?.method).toBe('answerCallbackQuery')
+  const changed = await send('42 Park Street, Unit 12345678')
+  expect(changed.text).toContain('42 Park Street, Unit 12345678')
+  expect(changed.text).toContain('0771234567')
+  expect(changed.text).toContain('Payment: Cash on delivery')
+  await click('Change payment method')
+  expect((await send('another option')).text).toContain('Which payment')
+  const revised = await click('Manual payment')
+  expect(revised.text).toContain('Payment: Manual payment')
+  expect(revised.text).toContain('42 Park Street')
+  expect(revised.text).toContain('Ana Silva')
+  expect(revised.buttons[0].action).not.toBe(oldSummary.buttons[0].action)
+  await send('change my address')
+  const kept = await click('Back to review')
+  expect(kept.text).toContain('42 Park Street')
+  expect(kept.text).toContain('Payment: Manual payment')
+  expect((await ok('store')).orders[0].address).toBe('123 Main Road')
+  expect(modelRequests).toHaveLength(callsBefore)
   const t = (await ok('store')).conversations.find((t) => t.channel === link)
   const checkout = await store(
     key,

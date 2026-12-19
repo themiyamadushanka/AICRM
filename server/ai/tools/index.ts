@@ -93,6 +93,7 @@ export function commerce(s: Store, thread: any, sandbox = false) {
   const invalidate = () => {
     delete checkout.confirmation
     delete checkout.snapshot
+    delete checkout.editing
     checkout.active = false
   }
   const set = (i: any, v: any, n: number) => {
