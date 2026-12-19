@@ -276,30 +276,17 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     delete c.snapshot
     delete c.editing
     const cats = run('list_categories')
-    const wa = t.channel.startsWith('wa:')
-    const size = wa ? 2 : 20
-    const pages = Math.max(1, Math.ceil(cats.length / size))
     const page = action.startsWith('categories:')
-      ? Math.max(0, Math.min(Number(action.split(':')[1]) || 0, pages - 1))
+      ? Math.max(0, Math.min(Number(action.split(':')[1]) || 0, Math.ceil(cats.length / 20) - 1))
       : 0
     return say(
-      cats.length
-        ? wa ? 'Browse categories · ' + (page + 1) + ' / ' + pages : 'What would you like to explore?'
-        : 'Browse our latest products.',
+      cats.length ? 'What would you like to explore?' : 'Browse our latest products.',
       [
-        ...cats.slice(page * size, page * size + size).map((x) => btn(x.name, 'cat:' + x.id)),
-        ...(wa
-          ? page + 1 < pages
-            ? [btn('Next', 'categories:' + (page + 1))]
-            : page > 0
-              ? [btn('Start again', 'categories:0')]
-              : [btn('View cart')]
-          : [
-              ...(page > 0 ? [btn('Previous', 'categories:' + (page - 1))] : []),
-              ...(page + 1 < pages ? [btn('Next', 'categories:' + (page + 1))] : []),
-              btn('New arrivals'),
-              btn('View cart'),
-            ]),
+        ...cats.slice(page * 20, page * 20 + 20).map((x) => btn(x.name, 'cat:' + x.id)),
+        ...(page > 0 ? [btn('Previous', 'categories:' + (page - 1))] : []),
+        ...(cats.length > (page + 1) * 20 ? [btn('Next', 'categories:' + (page + 1))] : []),
+        btn('New arrivals'),
+        btn('View cart'),
       ],
       [],
       undefined,

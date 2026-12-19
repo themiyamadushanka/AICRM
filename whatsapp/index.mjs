@@ -1,8 +1,6 @@
 import make, {
   useMultiFileAuthState,
   getInteractiveResponse,
-  generateWAMessageFromContent,
-  proto,
   DisconnectReason,
   jidNormalizedUser,
 } from 'baileys'
@@ -86,14 +84,7 @@ async function handle(sock, m) {
     log('whatsapp.message.skipped', { reason: cfg.number !== bot ? 'bot_number_mismatch' : 'sender_not_allowed' })
     return
   }
-  let choice = getInteractiveResponse(m)?.id
-  if (!choice) {
-    try {
-      const params = m.message.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson
-      const parsed = params && JSON.parse(params)
-      if (typeof parsed?.id === 'string' && parsed.id.length <= 128) choice = parsed.id
-    } catch { /* Invalid interactive response is not a selection. */ }
-  }
+  const choice = getInteractiveResponse(m)?.id
   const text = m.message.conversation || m.message.extendedTextMessage?.text
   if (!choice && !text) {
     log('whatsapp.message.skipped', { reason: 'unsupported_content' })
@@ -140,27 +131,8 @@ async function handle(sock, m) {
             ...(textMenu ? r.buttons.map((b) => b.index + '. ' + b.text) : []),
           ].join('\n')
     if (!body) continue
-    // Experimental native flow, with a separate readable message that survives unsupported clients.
     try {
       await sock.sendMessage(jid, { text: body })
-      if (live.buttons && r.buttons.length) {
-        const options = r.buttons.slice(0, 3)
-        try {
-          const message = generateWAMessageFromContent(jid, proto.Message.fromObject({
-            viewOnceMessage: { message: { interactiveMessage: {
-              body: { text: 'Choose an option or reply with its number above.' },
-              nativeFlowMessage: { buttons: options.map(b => ({
-                name: 'quick_reply',
-                buttonParamsJson: JSON.stringify({ display_text: b.text.slice(0, 20), id: b.id }),
-              })) },
-            } } },
-          }), { userJid: sock.user.id })
-          await sock.relayMessage(jid, message.message, { messageId: message.key.id })
-          log('whatsapp.delivery.native_flow_sent', { count: options.length })
-        } catch (error) {
-          log('whatsapp.delivery.native_flow_failed', diagnostic(error))
-        }
-      }
     } catch (error) {
       log('whatsapp.delivery.failed', { type: 'text', ...diagnostic(error) })
       throw error
