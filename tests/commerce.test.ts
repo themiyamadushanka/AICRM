@@ -37,6 +37,17 @@ async function login(username, pass = password) {
 const action = (op, extra = {}) => ok('action', { op, ...extra })
 const outbound: any[] = []
 let fail = false
+const calls: { method: string; data: any; id: number }[] = []
+let telegramId = 100
+let rejectOnce = ''
+const lastView = () =>
+  calls.findLast(
+    (c) =>
+      (c.method.startsWith('send') && c.method !== 'sendChatAction') ||
+      c.method === 'editMessageText' ||
+      c.method === 'editMessageCaption',
+  )!
+
 beforeAll(async () => {
   Object.assign(env, {
     DEMO: '0',
@@ -75,6 +86,22 @@ beforeAll(async () => {
     const data = typeof init.body === 'string' ? JSON.parse(init.body) : init.body
     if (String(url).endsWith('setWebhook')) secret = data.secret_token
     outbound.push(data)
+    const method = String(url).split('/').at(-1)!
+    const payload =
+      data instanceof FormData
+        ? {
+            caption: data.get('caption'),
+            reply_markup: JSON.parse(String(data.get('reply_markup') || 'null')),
+          }
+        : data
+    const id = payload.message_id ?? ++telegramId
+    calls.push({ method, data: payload, id })
+    if (rejectOnce === method) {
+      rejectOnce = ''
+      return Response.json({ ok: false }, { status: 503 })
+    }
+    if (method === 'sendPhoto' || method === 'sendMessage')
+      return Response.json({ ok: true, result: { message_id: id } })
     return Response.json({
       ok: true,
       result: String(url).endsWith('getMe') ? { username: 'relay_bot', id: 42 } : true,
@@ -107,7 +134,12 @@ beforeAll(async () => {
   key = (await ok('me')).store_id
 }, 60000)
 const send = async (text, update_id = ++uid, cb = '') => {
-  const m = { text, chat: { id: 7, type: 'private' }, from: { id: 7, first_name: 'Ana' } }
+  const m = {
+    message_id: cb ? lastView().id : 10,
+    text: cb ? lastView().data.text : text,
+    chat: { id: 7, type: 'private' },
+    from: { id: 7, first_name: 'Ana' },
+  }
   await hook(link, secret, {
     update_id,
     ...(cb ? { callback_query: { id: 'c', message: m, from: m.from, data: cb } } : { message: m }),
@@ -186,9 +218,17 @@ it('routes Telegram messages, switches images, compares, checks out and rejects 
   await send('123 Main Road')
   const summary = await send('Cash on delivery')
   expect(summary.text).toContain('2,700')
-  const callback = outbound.at(-1).reply_markup.inline_keyboard[0][0].callback_data
+  const callback = lastView().data.reply_markup.inline_keyboard[0][0].callback_data
   expect((await ok('store')).orders).toHaveLength(0)
   expect((await send('', ++uid, callback)).text).toContain('RL-')
+  expect(lastView().method).toBe('editMessageText')
+  expect(lastView().data.text).toContain('RL-')
+  expect(lastView().data.text).not.toContain('Confirm this order?')
+  expect(
+    lastView()
+      .data.reply_markup.inline_keyboard.flat()
+      .map((b) => b.text),
+  ).toEqual(['Track order'])
   await send('', uid, callback)
   await send('', ++uid, callback)
   const s = await ok('store')
@@ -223,7 +263,7 @@ it('isolates store records, media, operations and roles', async () => {
 })
 it('prevents overselling, stale actions and automated replies during takeover', async () => {
   expect((await send('Give me two black T-shirts')).text).toContain('enough')
-  const callback = outbound.at(-1).reply_markup.inline_keyboard[0][0].callback_data
+  const callback = lastView().data.reply_markup.inline_keyboard[0][0].callback_data
   await store(key, (s) => {
     get(s.callback_actions, callback).expires = 0
   })
@@ -317,6 +357,104 @@ it('restocks a cancelled order exactly once', async () => {
   await action('order', { id: o.id, status: 'Cancelled', paid: false })
   expect((await ok('store')).product_variants.find((v) => v.colour === 'Black').stock).toBe(2)
 })
+it('edits menus, photo captions, cart, checkout, retries and pagination without model calls', async () => {
+  const from = { id: 88 },
+    chat = { ...from, type: 'private' }
+  const message = (text: string) =>
+    hook(link, secret, { update_id: ++uid, message: { text, from, chat } })
+  const button = (name: string, source = lastView()) => {
+    const b = source.data.reply_markup.inline_keyboard.flat().find((x) => x.text === name)
+    expect(b, name).toBeTruthy()
+    return {
+      update_id: ++uid,
+      callback_query: {
+        id: String(uid),
+        from,
+        data: b.callback_data,
+        message: {
+          chat,
+          message_id: source.id,
+          text: source.data.text,
+          caption: source.data.caption,
+        },
+      },
+    }
+  }
+  const tap = async (name: string) => {
+    const start = calls.length
+    await hook(link, secret, button(name))
+    const methods = calls.slice(start).map((c) => c.method)
+    expect(methods.shift()).toBe('answerCallbackQuery')
+    return methods
+  }
+  const usage = (await ok('store')).token_usage.length
+  await message('menu')
+  const previous = lastView()
+  expect(await tap('View cart')).toEqual(['editMessageText', 'sendMessage'])
+  expect(calls.at(-2)?.id).toBe(previous.id)
+  expect(calls.at(-2)?.data.text).toContain('View cart selected')
+  expect(calls.at(-2)?.data.reply_markup.inline_keyboard).toEqual([])
+  await tap('Continue shopping')
+  await tap('T-shirts')
+  const card = calls.findLast((c) => c.method === 'sendPhoto' && c.data.caption.includes('Red'))!
+  const add = button('Add to cart', card)
+  const start = calls.length
+  await hook(link, secret, add)
+  expect(calls.slice(start).map((c) => c.method)).toEqual([
+    'answerCallbackQuery',
+    'editMessageCaption',
+    'sendMessage',
+    'editMessageReplyMarkup',
+  ])
+  expect(calls[start + 1].data.caption).toContain(card.data.caption)
+  expect(calls[start + 1].data.caption).toContain('Added to your cart')
+  const cart = lastView()
+  expect(cart.data.reply_markup.inline_keyboard[0].map((b) => b.text)).toEqual([
+    '− 1',
+    '+ 1',
+    'Remove 1',
+  ])
+  const obsolete = button('Remove 1')
+  expect(await tap('+ 1')).toEqual(['editMessageText'])
+  expect(lastView().id).toBe(cart.id)
+  expect(lastView().data.text).toContain('× 2')
+  await hook(link, secret, obsolete)
+  expect(calls.at(-1)?.method).toBe('answerCallbackQuery')
+  expect(await tap('+ 1')).toEqual(['editMessageText'])
+  expect(lastView().data.text).toContain('enough stock')
+  expect(lastView().data.text).not.toContain('✓')
+  expect(await tap('− 1')).toEqual(['editMessageText'])
+  expect(lastView().data.text).toContain('× 1')
+  const checkout = button('Checkout')
+  rejectOnce = 'sendMessage'
+  await expect(hook(link, secret, checkout)).rejects.toThrow()
+  const resume = calls.length
+  await hook(link, secret, checkout)
+  expect(calls.slice(resume).map((c) => c.method)).toEqual(['answerCallbackQuery', 'sendMessage'])
+  expect(lastView().data.text).toContain('name')
+  expect(await tap('Cancel checkout')).toEqual(['editMessageText'])
+  expect(lastView().data.text).toContain('Checkout cancelled')
+  expect(lastView().data.reply_markup.inline_keyboard).toEqual([])
+  await message('/cart')
+  expect(await tap('Remove 1')).toEqual(['editMessageText'])
+  expect(lastView().data.text).toContain('empty')
+  await action('products', {
+    name: 'Travel bag',
+    variants: ['Green', 'Gold'].map((colour) => ({
+      colour,
+      sku: 'bag-' + colour,
+      price: 250000,
+      stock: 3,
+    })),
+  })
+  await message('New arrivals')
+  const list = lastView()
+  expect(await tap('Next')).toEqual(['editMessageText'])
+  expect(lastView().id).toBe(list.id)
+  expect(await tap('Previous')).toEqual(['editMessageText'])
+  expect(lastView().data.text).toBe(list.data.text)
+  expect((await ok('store')).token_usage).toHaveLength(usage)
+}, 30000)
 it('enforces explicit admin suspension and session invalidation', async () => {
   const seller = (await ok('store')).id
   cookie = admin

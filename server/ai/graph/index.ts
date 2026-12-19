@@ -10,6 +10,20 @@ const output = z.object({
   images: z.array(z.string()).max(10),
   buttons: z.array(z.object({ title: z.string(), action: z.string() })),
   share: z.string().optional(),
+  view: z
+    .enum([
+      'menu',
+      'cart',
+      'product',
+      'page',
+      'checkout',
+      'summary',
+      'order',
+      'cancelled',
+      'handoff',
+      'error',
+    ])
+    .optional(),
 })
 export type Reply = z.infer<typeof output>
 const btn = (title: string, action = title) => ({ title, action })
@@ -55,19 +69,27 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     )
       ? ai.answer.trim()
       : ''
-  const say = (text: string, buttons: any[] = [], images: string[] = [], share?: string) => [
+  const say = (
+    text: string,
+    buttons: any[] = [],
+    images: string[] = [],
+    share?: string,
+    view?: Reply['view'],
+  ) => [
     output.parse({
       text: translate(text.slice(0, 3900)),
       buttons: buttons.map((b) => ({ ...b, title: translate(b.title) })),
       images: images.slice(0, 10),
       share,
+      view,
     }),
   ]
   const catalog = s.product_variants.filter((v) => available(s, v)),
     product = (v: any) => get(s.products, v.product)
   const title = (v: any) => [product(v).name, label(v)].filter(Boolean).join(' · ')
-  const cart = (prefix = '') => {
+  const cart = (prefix = '', view: Reply['view'] = 'cart', page = 0) => {
     const x = run('get_cart')
+    const start = Math.max(0, Math.min(page, Math.ceil(x.items.length / 8) - 1)) * 8
     return say(
       prefix +
         (x.items.length
@@ -91,16 +113,22 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
             money(x.subtotal)
           : 'Your cart is empty.'),
       [
-        ...x.items
-          .slice(0, 8)
-          .flatMap((i, n) => [
-            btn('− ' + (n + 1), 'minus:' + i.id),
-            btn('+ ' + (n + 1), 'plus:' + i.id),
-            btn('Remove ' + (n + 1), 'remove:' + i.id),
-          ]),
+        ...x.items.slice(start, start + 8).flatMap((i, index) => {
+          const n = start + index
+          return [
+            btn('− ' + (n + 1), 'minus:' + i.id + ':' + start / 8),
+            btn('+ ' + (n + 1), 'plus:' + i.id + ':' + start / 8),
+            btn('Remove ' + (n + 1), 'remove:' + i.id + ':' + start / 8),
+          ]
+        }),
+        ...(start ? [btn('Previous', 'cartpage:' + (start / 8 - 1))] : []),
+        ...(start + 8 < x.items.length ? [btn('Next', 'cartpage:' + (start / 8 + 1))] : []),
         ...(x.items.length ? [btn('Checkout'), btn('Clear cart')] : []),
         btn('Continue shopping'),
       ],
+      [],
+      undefined,
+      view,
     )
   }
   if (/^cancel (my )?order/.test(q)) {
@@ -109,7 +137,7 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   }
   if (/^(contact support|support|help|human|agent|complaint)$/.test(q) || ai.intent === 'human') {
     run('request_human_support')
-    return say('I’ve asked the team to join this conversation.')
+    return say('I’ve asked the team to join this conversation.', [], [], undefined, 'handoff')
   }
   if (/^((track|where is|status of)( my)?( order)?|orders)$/.test(q) || ai.intent === 'track') {
     const o = run('get_order_status')
@@ -125,7 +153,13 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     )
   }
   if (/^(hi|hey|hello|start|menu|ayubowan)$/.test(q) || /^(ආයුබෝවන්|வணக்கம்)/u.test(raw))
-    return say(settings.greeting || 'Hi! What are you looking for today?', q === 'menu' ? menu : [])
+    return say(
+      settings.greeting || 'Hi! What are you looking for today?',
+      q === 'menu' ? menu : [],
+      [],
+      undefined,
+      q === 'menu' ? 'menu' : undefined,
+    )
   if (/^(thanks|thank you|thanks a lot|thank you so much|ty)$/.test(q))
     return say('You’re welcome!')
   if (ai.intent === 'chat' && natural && !/[{}]/.test(natural)) return say(natural)
@@ -134,11 +168,17 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     ai.intent === 'categories'
   ) {
     const cats = run('list_categories')
-    return say(cats.length ? 'What would you like to explore?' : 'Browse our latest products.', [
-      ...cats.slice(0, 35).map((x) => btn(x.name, 'cat:' + x.id)),
-      btn('New arrivals'),
-      btn('View cart'),
-    ])
+    return say(
+      cats.length ? 'What would you like to explore?' : 'Browse our latest products.',
+      [
+        ...cats.slice(0, 35).map((x) => btn(x.name, 'cat:' + x.id)),
+        btn('New arrivals'),
+        btn('View cart'),
+      ],
+      [],
+      undefined,
+      'menu',
+    )
   }
   if (/^(view cart|show my cart|cart|edit cart)$/.test(q) || ai.intent === 'cart') {
     c.active = false
@@ -152,15 +192,30 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   if (q === 'cancel checkout') {
     c.active = false
     delete c.confirmation
-    return cart('Checkout cancelled.\n')
+    return t.channel === 'play'
+      ? cart('Checkout cancelled.\n')
+      : say(
+          'Checkout cancelled. Your cart is saved. Send /cart to return to it.',
+          [],
+          [],
+          undefined,
+          'cancelled',
+        )
   }
+  if (action.startsWith('cartpage:')) return cart('', 'cart', Number(action.split(':')[1]))
   if (action && /^(minus|plus|remove):/.test(action)) {
-    const [op, key] = action.split(':'),
+    const [op, key, current] = action.split(':'),
       line = get(lines(), key),
       quantity = line.quantity + (op === 'plus' ? 1 : -1)
+    if (op === 'plus' && quantity > get(s.product_variants, line.variant).stock)
+      return cart(
+        'There isn’t enough stock. Your quantity hasn’t changed.\n',
+        'error',
+        Number(current || 0),
+      )
     if (op === 'remove' || !quantity) run('remove_cart_item', { key })
     else run('update_cart_quantity', { key, quantity })
-    return cart()
+    return cart('', 'cart', Number(current || 0))
   }
   if (/^(remove|delete|change|set quantity)/.test(q)) {
     const [from, to] = q.split(' to ')
@@ -194,21 +249,31 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   }
   if (q === 'confirm order' || action.startsWith('confirm:')) {
     if (!c.confirmation || !c.active || (action && action !== 'confirm:' + c.confirmation))
-      return say('Confirmation expired. Please check your cart.', [btn('View cart')])
+      return say(
+        'Confirmation expired. Please check your cart.',
+        [btn('View cart')],
+        [],
+        undefined,
+        'error',
+      )
     if (t.channel === 'play') {
       c.active = false
       delete c.confirmation
       return say('Playground checkout complete. No order was placed or stock changed.', menu)
     }
     const order = run('confirm_order', { key: c.confirmation })
-    return say('Order received! Reference ' + order.ref + ' · ' + money(order.total), [
-      btn('Track order'),
-    ])
+    return say(
+      'Order received! Reference ' + order.ref + ' · ' + money(order.total),
+      [btn('Track order')],
+      [],
+      undefined,
+      'order',
+    )
   }
   if (c.active || q === 'checkout' || q === 'edit details') {
-    if (!lines().length) return cart()
+    if (!lines().length) return cart('', 'error')
     if (!run('get_cart').items.every((i) => i.available))
-      return cart('Please update unavailable items.\n')
+      return cart('Please update unavailable items.\n', 'error')
     if (q === 'edit details')
       for (const k of ['name', 'phone', 'address', 'payment', 'delivery']) delete c[k]
     const details: any = {}
@@ -230,14 +295,16 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     }
     run('update_checkout_details', { details })
     const cancel = [btn('Cancel checkout')]
-    if (!c.name) return say('What name should we use for delivery?', cancel)
-    if (!c.phone) return say('What’s your phone number?', cancel, [], 'contact')
-    if (!c.address) return say('What’s your delivery address?', cancel, [], 'location')
+    const prompt = (text: string, buttons = cancel, share?: string) =>
+      say(text, buttons, [], share, 'checkout')
+    if (!c.name) return prompt('What name should we use for delivery?', cancel)
+    if (!c.phone) return prompt('What’s your phone number?', cancel, 'contact')
+    if (!c.address) return prompt('What’s your delivery address?', cancel, 'location')
     if (!s.settings.pickup) c.delivery = 'Delivery'
     if (!c.delivery)
-      return say('Choose a delivery method.', [btn('Delivery'), btn('Pickup'), ...cancel])
+      return prompt('Choose a delivery method.', [btn('Delivery'), btn('Pickup'), ...cancel])
     if (!c.payment)
-      return say('How would you like to pay?', [
+      return prompt('How would you like to pay?', [
         btn('Cash on delivery'),
         btn('Manual payment'),
         ...cancel,
@@ -260,6 +327,9 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
         btn('Edit cart'),
         ...cancel,
       ],
+      [],
+      undefined,
+      'summary',
     )
   }
   if (
@@ -293,7 +363,7 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   let page = 0
   if (['choose', 'add'].includes(verb)) found = [get(catalog, key)]
   else if (verb === 'cat') found = run('list_category_products', { key })
-  else if (verb === 'page') {
+  else if (verb === 'page' || verb === 'back') {
     found = (t.results || []).map((k) => catalog.find((v) => v.id === k)).filter(Boolean)
     page = Number(key)
   } else if (q === 'special offers') found = found.filter((v) => v.discount != null)
@@ -408,6 +478,14 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
       )
     }
   }
+  if (!found.length && action)
+    return say(
+      'No matching items are available right now.',
+      [btn('Browse categories'), btn('View cart')],
+      [],
+      undefined,
+      'error',
+    )
   if (!found.length)
     return say(
       settings.fallback ||
@@ -424,14 +502,19 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
         (v) => v.stock < quantity + (lines().find((l) => l.variant === v.id)?.quantity || 0),
       )
     )
-      return say(settings.unavailable || 'There isn’t enough stock.', [
-        btn('New arrivals'),
-        btn('View cart'),
-      ])
+      return say(
+        settings.unavailable || 'There isn’t enough stock.',
+        [btn('New arrivals'), btn('View cart')],
+        [],
+        undefined,
+        'error',
+      )
     found.forEach((v) => run('add_cart_item', { variant: v.id, quantity }))
     return cart()
   }
-  if (verb !== 'page') t.results = found.map((v) => v.id)
+  if (verb !== 'page' && verb !== 'back' && verb !== 'choose') t.results = found.map((v) => v.id)
+  if (verb === 'page' || verb === 'back')
+    page = Math.max(0, Math.min(page, Math.ceil(found.length / 3) - 1))
   const shown = found.slice(page * 3, page * 3 + 3)
   t.recent = Array.from(
     new Set([
@@ -439,11 +522,35 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
       ...shown.map((v) => v.id),
     ]),
   ).slice(-8)
+  // Keep Telegram pagination on one text message. Open the selected variant
+  // separately so flipping pages never changes a previous product's photos.
+  if (t.channel !== 'play' && (found.length > 3 || verb === 'page' || verb === 'back')) {
+    return say(
+      [
+        'Products · ' + (page + 1) + ' / ' + Math.ceil(found.length / 3),
+        ...shown.map(
+          (v, i) => i + 1 + '. ' + title(v) + ' — ' + (v.stock ? money(price(v)) : 'Sold out'),
+        ),
+      ].join('\n'),
+      [
+        ...shown.map((v, i) =>
+          btn(i + 1 + '. ' + title(v).slice(0, 48), 'choose:' + v.id + ':' + page),
+        ),
+        ...(page ? [btn('Previous', 'page:' + (page - 1))] : []),
+        ...(found.length > (page + 1) * 3 ? [btn('Next', 'page:' + (page + 1))] : []),
+        btn('View cart'),
+      ],
+      [],
+      undefined,
+      'page',
+    )
+  }
   return shown.flatMap((v, n) => {
     const p = product(v),
       images = run('get_variant_images', { key: v.id })
     const buttons =
       v.stock && (action || compare || shown.length > 1) ? [btn('Add to cart', 'add:' + v.id)] : []
+    if (verb === 'choose' && pageText) buttons.push(btn('Back to products', 'back:' + pageText))
     if (n === shown.length - 1) {
       if (page) buttons.push(btn('Previous', 'page:' + (page - 1)))
       if (found.length > (page + 1) * 3) buttons.push(btn('Next', 'page:' + (page + 1)))
@@ -466,7 +573,7 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
       line += ' This option is sold out right now.'
     if (!images.length && /image|photo|picture|show me/.test(q))
       line += ' I don’t have a photo of this exact option yet.'
-    return say(line, buttons, images)
+    return say(line, buttons, images, undefined, 'product')
   })
 }
 const State = Annotation.Root({
@@ -513,6 +620,7 @@ const graph = new StateGraph(State)
             Object.assign(s, before)
             result = [
               {
+                view: 'error',
                 text:
                   error.status === 400
                     ? error.message
@@ -533,6 +641,13 @@ const graph = new StateGraph(State)
           t.summary = result.map((r) => r.text.slice(0, 100)).join(' ')
           if (ctx.event) {
             const job = get(s.background_jobs, ctx.event)
+            const claimed = s.callback_actions.find(
+              (a) => a.id === job.callbackId && a.claim === ctx.event,
+            )
+            if (claimed) {
+              claimed.used = true
+              delete claimed.claim
+            }
             job.revision = ctx.revision
             job.replies = result
             job.stage = 'sending'

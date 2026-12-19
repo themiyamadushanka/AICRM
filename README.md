@@ -68,3 +68,13 @@ Demo thumbnails are remote Unsplash photos downloaded for the development fixtur
 Production functions use bom1 near the Mumbai database. Revisit the region if the database moves. GPT-5 mini defaults to minimal reasoning unless AI_REASONING_EFFORT overrides it. The SDK makes one attempt. A full catalog that fits in eight variants needs no vector shortlist. Document search is skipped for stores with no knowledge chunks.
 
 Filter Vercel runtime logs for relay.latency. Durations are milliseconds. cold marks the first webhook in a module instance and init measures application imports through handler setup, excluding platform provisioning. delivered ends at the final Telegram send acknowledgement. total includes job cleanup. For ordinary messages, messageToAckApprox uses Telegram's whole-second send timestamp and may overstate elapsed time by up to one second plus clock skew. No metric measures handset rendering. dbCalls include transaction setup and commit, sqlCalls measure individual application queries. Nested or concurrent timings overlap. route, nodeModel, nodeRespond, embedding, rag, productSearch, azureCalls, reasoning (tokens), typing, images and telegramCalls describe individual stages when applicable. The job snapshot precedes final commit. Use the runtime log for complete totals.
+
+### Telegram interaction lifecycle
+
+The webhook acknowledges callbacks immediately. The graph commits the action and its reply before Telegram delivery starts. Buttons are scoped to a chat, conversation revision and originating message. A retried update resumes from the saved delivery step.
+
+- UPDATE_IN_PLACE edits a cart or results page and replaces its controls. A rejected quantity shows the stock warning with the current quantities.
+- TRANSITION resolves the original prompt, then delivers the next view. A single product photo carries its caption and controls when it fits Telegram's caption limit. Albums keep a separate text message for controls.
+- FINALIZE replaces an order confirmation, cancellation or handoff prompt with the outcome. An order receipt keeps a tracking action. Telegram's native contact and location keyboards require separate messages.
+
+For more than three matches, tap a row on the paginated price list to open the full product and photos. Previous and Next update the list in place. The seller transcript retains the shopping events even when Telegram shows only the latest view.

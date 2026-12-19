@@ -1,3 +1,4 @@
+import { editPayload, delivery, rows, type View } from './lifecycle.js'
 import { trace, timed, metrics, mark, elapsed } from '../../perf.js'
 import { store, query, id, check, now, add, get, env, local } from '../../db.js'
 import { seal, open, hash, supa } from '../../auth/index.js'
@@ -26,8 +27,21 @@ async function api(token: string, method: string, data: any = {}) {
       body: form ? data : JSON.stringify(data),
       signal: AbortSignal.timeout(method === 'sendChatAction' ? 1200 : 5500),
     }).catch(() => null)
-    check(response?.ok, 'Telegram rejected ' + method, 502)
-    return ((await response.json()) as any).result
+    check(response, 'Telegram unavailable', 502)
+    const body = (await response.json()) as any
+    if (!response.ok || body.ok === false) {
+      if (method.startsWith('editMessage') && response.status === 400) {
+        if (/message is not modified/i.test(body.description)) return true
+        if (
+          /message to edit not found|message can.t be edited|message_id_invalid|message identifier is not specified/i.test(
+            body.description,
+          )
+        )
+          return null
+      }
+      check(false, 'Telegram rejected ' + method, 502)
+    }
+    return body.result
   })
 }
 export async function connection(key: string, op: string, value: string) {
@@ -90,8 +104,19 @@ export class Telegram implements Channel {
     public link: any,
   ) {}
   async send(chat: string, r: Reply, thread: string, human = false, revision = '') {
+    return !!(await this.render(chat, r, thread, human, revision))
+  }
+  async render(
+    chat: string,
+    r: Reply,
+    thread: string,
+    human: boolean,
+    revision: string,
+    source?: View,
+  ): Promise<View | undefined> {
     const token = open(this.link.token),
       chat_id = chat
+    const group = id()
     const buttons = await store(
       this.key,
       (s) => {
@@ -101,28 +126,47 @@ export class Telegram implements Channel {
         if (
           !human &&
           t.paused &&
+          r.view !== 'handoff' &&
           !r.text.startsWith('I’ve asked') &&
           !r.text.startsWith('The team')
         )
           return null
         s.callback_actions = s.callback_actions.filter((a) => a.expires > Date.now())
-        return r.buttons.map((b) => [
-          {
-            text: b.title,
-            callback_data: add(s.callback_actions, {
-              thread,
-              action: b.action,
-              title: b.title,
-              chat,
-              expires: Date.now() + 1800000,
-            }).id,
-          },
-        ])
+        if (r.share) return []
+        return r.buttons.map((b) => ({
+          text: b.title,
+          callback_data: add(s.callback_actions, {
+            thread,
+            action: b.action,
+            title: b.title,
+            chat,
+            revision,
+            group,
+            expires: Date.now() + 1800000,
+          }).id,
+        }))
       },
       true,
       { event: '' },
     )
-    if (!buttons) return false
+    if (!buttons) return
+    const keyboard = rows(buttons, r)
+    const view = (result: any, photo = false) => ({
+      id: result.message_id,
+      photo,
+      kind: r.view,
+      // Only prompt text is needed to recognize a repeated question. Never
+      // copy a checkout summary with contact details into thread metadata.
+      text: r.view === 'checkout' ? r.text : undefined,
+      group,
+    })
+    if (source) {
+      const edit = editPayload(chat, source, r.text, keyboard)
+      const result = await api(token, edit.method, edit.data)
+      if (result !== null) return view({ message_id: source.id }, source.photo)
+      // An inaccessible source cannot be repaired. Deliver the next view once.
+      if (!buttons.length && !r.view) return { ...source, kind: undefined }
+    }
     if (r.images.length) {
       try {
         const form = new FormData()
@@ -142,7 +186,14 @@ export class Telegram implements Channel {
             'media',
             JSON.stringify(r.images.map((_, i) => ({ type: 'photo', media: 'attach://file' + i }))),
           )
-        await api(token, group ? 'sendMediaGroup' : 'sendPhoto', form)
+        const card = !group && r.text.length <= 1024
+        if (card) {
+          form.set('caption', r.text)
+          if (buttons.length)
+            form.set('reply_markup', JSON.stringify({ inline_keyboard: keyboard }))
+        }
+        const result = await api(token, group ? 'sendMediaGroup' : 'sendPhoto', form)
+        if (card) return view(result, true)
       } catch {
         console.warn('Telegram media delivery failed')
         r = { ...r, text: r.text.slice(0, 3800) + '\nI couldn’t send the photo just now.' }
@@ -158,10 +209,9 @@ export class Telegram implements Channel {
           one_time_keyboard: true,
         }
       : buttons.length
-        ? { inline_keyboard: buttons }
+        ? { inline_keyboard: keyboard }
         : { remove_keyboard: true }
-    await api(token, 'sendMessage', { chat_id, text: r.text, reply_markup })
-    return true
+    return view(await api(token, 'sendMessage', { chat_id, text: r.text, reply_markup }))
   }
 }
 export const hook = (...args: Parameters<typeof receive>) => trace(() => receive(...args))
@@ -176,8 +226,9 @@ async function receive(linkId: string, secret: string, u: any) {
   if (m?.chat?.type !== 'private' || m.chat.id !== user?.id) return
   const chat = String(user.id),
     event = linkId + '-' + u.update_id
-  if (cb)
-    void api(open(link.token), 'answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {})
+  const ack = cb
+    ? api(open(link.token), 'answerCallbackQuery', { callback_query_id: cb.id }).catch(() => {})
+    : undefined
   const job = await store(
     key,
     (s) => {
@@ -190,6 +241,7 @@ async function receive(linkId: string, secret: string, u: any) {
           prepare(s, key, link.id, chat, prior.text, prior.action, prior.profile, event)
         return prior
       }
+      let source: View | undefined
       let action = '',
         text =
           m.text ||
@@ -197,12 +249,29 @@ async function receive(linkId: string, secret: string, u: any) {
           (m.location ? 'Location ' + m.location.latitude + ', ' + m.location.longitude : '')
       if (cb) {
         const a = s.callback_actions.find(
-          (a) => a.id === cb.data && a.chat === chat && !a.used && a.expires > Date.now(),
+          (a) =>
+            a.id === cb.data && a.chat === chat && !a.used && !a.claim && a.expires > Date.now(),
         )
-        if (!a || get(s.conversations, a.thread).channel !== link.id) return
+        if (!a) return
+        const thread = get(s.conversations, a.thread)
+        if (
+          thread.channel !== link.id ||
+          thread.paused ||
+          s.ai_settings[0]?.enabled === false ||
+          (a.revision ? a.revision !== thread.revision : !!thread.telegramViews) ||
+          (a.messageId && a.messageId !== m.message_id) ||
+          !Number.isInteger(m.message_id)
+        )
+          return
+        source = {
+          id: m.message_id,
+          photo: !!m.photo?.length || m.caption !== undefined,
+          text: m.caption ?? m.text,
+          kind: a.kind,
+        }
         action = a.action
         text = a.title
-        a.used = true
+        a.claim = event
       }
       if (!text) return
       add(s.webhook_events, { id: event, channel: link.id })
@@ -215,47 +284,83 @@ async function receive(linkId: string, secret: string, u: any) {
         lease: Date.now() + 55000,
         profile: { name: user.first_name, username: user.username },
       })
-      prepare(s, key, link.id, chat, created.text, action, created.profile, event)
+      const ctx = prepare(s, key, link.id, chat, created.text, action, created.profile, event)
+      const t = get(s.conversations, ctx.thread)
+      created.previous = t.telegramViews || []
+      if (source) {
+        created.source = source
+        created.callbackId = cb.data
+      }
       return created
     },
     true,
     { event },
   )
-  if (!job) return
+  if (!job) {
+    await ack
+    return
+  }
   try {
-    if (cb)
-      void api(open(link.token), 'editMessageReplyMarkup', {
-        chat_id: chat,
-        message_id: m.message_id,
-        reply_markup: { inline_keyboard: [] },
-      }).catch(() => {})
     if (!job.replies && requiresModel(job.ctx))
       void api(open(link.token), 'sendChatAction', { chat_id: chat, action: 'typing' }).catch(
         () => {},
       )
-    const replies = job.replies || (await respond(job.ctx))
+    const replies: Reply[] = job.replies || (await respond(job.ctx))
     const thread = job.thread,
       revision = job.revision || job.ctx?.revision
-    for (let index = job.sent || 0; index < replies.length; index++) {
-      if (await new Telegram(key, link).send(chat, replies[index], thread, false, revision)) {
-        mark('delivered', elapsed())
-        if (!cb && Number.isInteger(m.date)) mark('messageToAckApprox', Date.now() - 1000 * m.date)
+    const telegram = new Telegram(key, link)
+    const previous: View[] = job.previous || []
+    const { source, steps } = delivery(previous, job.source, job.action, job.text, replies)
+    const views: View[] = job.views || []
+    const save = (s: any, j: any, count: number) => {
+      j.sent = count
+      j.views = views
+      const t = get(s.conversations, thread)
+      if (t.revision !== revision) return
+      t.telegramViews = views
+      for (const v of views) {
+        const group = v.group
+        if (group)
+          for (const a of s.callback_actions)
+            if (a.group === group && a.thread === thread) {
+              a.messageId = v.id
+              a.kind = v.kind
+            }
       }
-      if (index + 1 < replies.length)
-        await store(
-          key,
-          (s) => {
-            get(s.background_jobs, event).sent = index + 1
-          },
-          true,
-          { event },
-        )
     }
+    let delivered = false
+    for (let index = job.sent || 0; index < steps.length; index++) {
+      const step = steps[index]
+      const result = await telegram.render(chat, step.reply, thread, false, revision, step.target)
+      if (!result) break
+      if (step.reply.buttons.length && !step.reply.share && result.id) views.push(result)
+      delivered = true
+      mark('delivered', elapsed())
+      if (!cb && Number.isInteger(m.date)) mark('messageToAckApprox', Date.now() - 1000 * m.date)
+      if (index + 1 < steps.length)
+        await store(key, (s) => save(s, get(s.background_jobs, event), index + 1), true, { event })
+    }
+    if (delivered)
+      await Promise.all(
+        previous
+          .filter((v) => v.id !== source?.id)
+          .map(async (v) => {
+            const edit = editPayload(chat, v, undefined, [])
+            await api(open(link.token), edit.method, edit.data).catch(() =>
+              console.warn('Could not retire older controls'),
+            )
+          }),
+      )
+    await ack
     await store(
       key,
       (s) => {
         const j = get(s.background_jobs, event)
-        j.sent = replies.length
+        save(s, j, steps.length)
+        delete j.callbackId
+        delete j.source
+        delete j.previous
+        delete j.views
         j.stage = 'done'
         j.perf = structuredClone(metrics())
         delete j.replies
