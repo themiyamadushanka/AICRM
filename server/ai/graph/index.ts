@@ -60,7 +60,7 @@ function browse(s: Store, text: string, active: boolean) {
       q,
     )
   )
-    return 'Browse categories'
+    return /^(?:products|items|product list|price list)$/.test(subject) && /\b(all|show|list|see|view|send)\b/.test(q) ? 'Browse products' : 'Browse categories'
   if (
     active ||
     !subject ||
@@ -262,7 +262,10 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     )
   if (/^(thanks|thank you|thanks a lot|thank you so much|ty)$/.test(q))
     return say('You’re welcome!')
-  if (ai.intent === 'chat' && natural && !/[{}]/.test(natural)) return say(natural)
+  if (!action && !c.active && ai.intent === 'chat')
+    return say(natural && !/[{}]/.test(natural) ? natural : 'Could you tell me a little more about what you mean?')
+  if (!action && !c.active && ai.unavailable && /^(how (are|r) (you|u)( doing)?|how s it going|what s up|what|huh|sorry|pardon|what do you mean)$/.test(q))
+    return say(/^(how|what s up)/.test(q) ? 'I’m here and happy to help! How are you?' : 'Sorry if that was unclear. What would you like me to explain?')
   if (
     action.startsWith('categories:') ||
     /^(browse categories|shop|categories|continue shopping|i don t know what to buy)$/.test(q) ||
