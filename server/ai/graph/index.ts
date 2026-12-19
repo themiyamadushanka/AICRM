@@ -420,7 +420,9 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     const matches = found.filter((v) =>
       terms.some((w) => norm(product(v).search || product(v).name).includes(w)),
     )
-    if (matches.length) found = matches
+    const named = found.filter((v) => norm(product(v).name) === q)
+    if (named.length) found = named
+    else if (matches.length) found = matches
     else if (ai.related?.length && !selected && !colours.length && !sizes.length)
       found = found.filter((v) => ai.related.includes(v.product))
     else if (

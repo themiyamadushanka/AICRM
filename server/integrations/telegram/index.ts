@@ -7,11 +7,10 @@ export interface Channel {
   send(chat: string, r: Reply, thread: string): Promise<boolean>
 }
 export async function bytes(key: string, file: string) {
-  if (local) {
-    const [f] = await query('select bytes from files where store_id=$1 and id=$2', [key, file])
-    check(f, 'Image not found', 404)
-    return Buffer.from(f.bytes)
-  }
+  // Imported demo illustrations live in files. Normal uploads use private storage.
+  const [f] = await query('select bytes from files where store_id=$1 and id=$2', [key, file])
+  check(f && (f.bytes || !local), 'Image not found', 404)
+  if (f.bytes) return Buffer.from(f.bytes)
   const { data } = await supa()
     .storage.from('relay-private')
     .download(key + '/' + file + '.webp')

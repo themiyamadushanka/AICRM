@@ -401,6 +401,15 @@ export function Seller(props) {
             )
           }}
         >
+          {ai && (
+            <div>
+              <h2>Bot instructions</h2>
+              <p>
+                Set the tone and shopping advice for this store. In Custom instructions, describe
+                what to ask before recommending an item. Add store policies in Knowledge Base.
+              </p>
+            </div>
+          )}
           <Fields
             d={d}
             set={set}
@@ -609,16 +618,14 @@ export function Seller(props) {
             <h2 className="heading">Token ledger</h2>
             <Table
               headers={['Time', 'Type', 'Reference', 'Amount']}
-              rows={s.token_ledger
-                .sort(byDate)
-                .map((l) => ({
-                  cells: [
-                    new Date(l.date).toLocaleString(),
-                    l.reason || 'Allocation',
-                    l.request || '—',
-                    l.amount,
-                  ],
-                }))}
+              rows={s.token_ledger.sort(byDate).map((l) => ({
+                cells: [
+                  new Date(l.date).toLocaleString(),
+                  l.reason || 'Allocation',
+                  l.request || '—',
+                  l.amount,
+                ],
+              }))}
             />
           </div>
         </>

@@ -36,6 +36,7 @@ async function login(username, pass = password) {
 }
 const action = (op, extra = {}) => ok('action', { op, ...extra })
 const outbound: any[] = []
+const modelRequests: any[] = []
 let fail = false
 const calls: { method: string; data: any; id: number }[] = []
 let telegramId = 100
@@ -60,6 +61,7 @@ beforeAll(async () => {
   })
   vi.stubGlobal('fetch', async (url, init) => {
     if (String(url).includes('model.test')) {
+      modelRequests.push(JSON.parse(init.body))
       if (fail) return new Response('{}', { status: 429 })
       return Response.json({
         id: 'mock',
@@ -166,7 +168,7 @@ it('sets up storefront with actual image uploads and a private knowledge index',
     enabled: true,
     greeting: 'Hi Ana!',
     tone: 'Warm',
-    instructions: 'Be helpful',
+    instructions: 'Ask about the occasion before suggesting a gift.',
     strategy: '',
     preferences: '',
     unavailable: '',
@@ -203,6 +205,11 @@ it('routes Telegram messages, switches images, compares, checks out and rejects 
   expect(timings.map((t) => t.azureCalls.length)).toEqual([0, 1, 1])
   expect(timings[1].reasoning).toBe(20)
   expect(timings[1].productSearch).toBeUndefined()
+  const request = modelRequests.at(-1)
+  const input = JSON.parse(request.input.slice(request.input.indexOf('{')))
+  expect(input.style.instructions).toContain('Ask about the occasion')
+  expect(request.instructions).toContain('seller guidance')
+  expect(input.catalog[0].unitPrice).toBe(2500)
   expect(red.text).toContain('Red')
   expect(red.buttons).toEqual([])
   expect(black.text).toContain('Black')
