@@ -9,7 +9,7 @@ export function azureConfigured(env = process.env) {
   return count === names.length
 }
 
-export async function azureAuth(storeId, number, localDir, env = process.env) {
+export async function azureAuth(storeId, number, localDir, env = process.env, log = () => {}) {
   if (!azureConfigured(env)) throw new Error('Azure session storage not configured')
   if (!/^[a-z0-9]{3,24}$/.test(env.AZURE_STORAGE_ACCOUNT) || !/^[a-z0-9-]{3,63}$/.test(env.AZURE_STORAGE_CONTAINER)) throw new Error('Invalid Azure storage identity')
   if (!/^[a-fA-F0-9]{64}$/.test(env.WA_STORAGE_ENCRYPTION_KEY)) throw new Error('WA_STORAGE_ENCRYPTION_KEY must be 64 hex characters')
@@ -26,7 +26,7 @@ export async function azureAuth(storeId, number, localDir, env = process.env) {
     if (res.status === 404 && (method === 'GET' || method === 'DELETE')) {
       if (res.headers.get('x-ms-error-code') === 'BlobNotFound') return null
     }
-    if (!res.ok) throw new Error('Azure session storage HTTP ' + res.status)
+    if (!res.ok) throw new Error('Azure session storage HTTP ' + res.status + ' ' + (res.headers.get('x-ms-error-code') || 'Unknown'))
     return method === 'GET' ? Buffer.from(await res.arrayBuffer()) : null
   }
   function seal(name, value) {
@@ -45,6 +45,7 @@ export async function azureAuth(storeId, number, localDir, env = process.env) {
   }
   const put = (name, value) => request('PUT', name, seal(name, value))
   const del = name => request('DELETE', name)
+  log('whatsapp.azure.read_metadata')
   let revoked = await get('.revoked')
   let creds = await get('creds.json')
   const migrated = await get('.initialized')
@@ -53,14 +54,23 @@ export async function azureAuth(storeId, number, localDir, env = process.env) {
     try { files = await readdir(localDir) } catch (e) { if (e.code !== 'ENOENT') throw e; files = [] }
     if (files.includes('.revoked')) { await put('.revoked', true); revoked = true }
     else if (files.includes('creds.json')) {
-      for (const name of files.filter(n => n.endsWith('.json') && n !== 'creds.json')) {
-        await put(name, JSON.parse(await readFile(localDir + '/' + name, 'utf8'), BufferJSON.reviver))
+      const names = files.filter(n => n.endsWith('.json') && n !== 'creds.json')
+      log('whatsapp.azure.migration_started', { count: names.length })
+      for (let i = 0; i < names.length; i += 8) {
+        await Promise.all(names.slice(i, i + 8).map(async name => {
+          let value
+          try { value = JSON.parse(await readFile(localDir + '/' + name, 'utf8'), BufferJSON.reviver) }
+          catch { throw new Error('Local session key unreadable; migration stopped without deleting files') }
+          await put(name, value)
+        }))
+        if (i % 80 === 0 || i + 8 >= names.length) log('whatsapp.azure.migration_progress', { completed: Math.min(i + 8, names.length), total: names.length })
       }
       creds = JSON.parse(await readFile(localDir + '/creds.json', 'utf8'), BufferJSON.reviver)
       await put('creds.json', creds)
     }
   }
   await put('.initialized', true)
+  log('whatsapp.azure.metadata_ready', { hasCredentials: !!creds, revoked: !!revoked })
   // Each pairing has its own key namespace; revoked credentials are never reused.
   let generation = await get('.generation') || ''
   const state = {
