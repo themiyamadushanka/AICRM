@@ -74,6 +74,33 @@ function browse(s: Store, text: string, active: boolean) {
   const category = s.categories.find((c) => c.active && norm(c.name) === subject)
   return category ? 'cat:' + category.id : ''
 }
+function sizeWords(text: string) {
+  return text.replace(
+    /\b(extra small|extra large|small|medium|large)\b/g,
+    (word) =>
+      ({ 'extra small': 'xs', 'extra large': 'xl', small: 's', medium: 'm', large: 'l' })[word]!,
+  )
+}
+function namedProducts(s: Store, q: string) {
+  const tokens = new Set(q.split(' '))
+  const scored = s.products
+    .filter((p) => p.active)
+    .map((p) => {
+      const name = norm(p.name)
+      const parts = name.split(' ')
+      const hits = parts.filter((w) => tokens.has(w)).length
+      return {
+        id: p.id,
+        score: has(q, name)
+          ? 100 + parts.length
+          : hits >= 2 && hits >= parts.length * 0.65
+            ? hits
+            : 0,
+      }
+    })
+  const best = Math.max(0, ...scored.map((p) => p.score))
+  return new Set(scored.filter((p) => best && p.score === best).map((p) => p.id))
+}
 function editField(q: string) {
   const m = q.match(
     /^(?:(?:please|can i|i want to) )?(?:change|edit|update|new|different|use a different) (?:my |the )?(?:(?:shipping|delivery) )?(address|payment(?: method)?)$/,
@@ -431,8 +458,11 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
   }
   const compare = q.startsWith('compare') || ai.intent === 'compare',
     adding = /^(add|give me|buy)\b/.test(q)
-  const words = q + ' ' + norm(ai.query || '')
-  const colours = catalog.filter((v) => has(words, v.colour)).map((v) => v.colour),
+  const allColours = /\ball (?:the )?colou?rs?\b/.test(q)
+  const words = q + ' ' + sizeWords(q) + (allColours ? '' : ' ' + norm(ai.query || ''))
+  const colours = allColours
+      ? []
+      : catalog.filter((v) => has(words, v.colour)).map((v) => v.colour),
     sizes = catalog.filter((v) => has(words, v.size)).map((v) => v.size)
   let found = catalog
   const recent = (t.recent || []).map((k) => catalog.find((v) => v.id === k)).filter(Boolean)
@@ -502,7 +532,8 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     const matches = found.filter((v) =>
       terms.some((w) => norm(product(v).search || product(v).name).includes(w)),
     )
-    const named = found.filter((v) => norm(product(v).name) === q)
+    const ids = namedProducts(s, q)
+    const named = found.filter((v) => ids.has(v.product))
     if (named.length) found = named
     else if (matches.length) found = matches
     else if (ai.related?.length && !selected && !colours.length && !sizes.length)
@@ -528,6 +559,7 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     if (sizes.length) found = found.filter((v) => sizes.includes(v.size))
     if (
       ai.picked &&
+      !/\ball\b/.test(q) &&
       !adding &&
       !compare &&
       !amount &&
@@ -538,7 +570,7 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
         pick &&
         (!colours.length || colours.includes(pick.colour)) &&
         (!sizes.length || sizes.includes(pick.size)) &&
-        (found.includes(pick) || !found.length)
+        found.includes(pick)
       )
         found = [pick]
     }
@@ -774,6 +806,7 @@ export async function converse(
 export function requiresModel(ctx: any) {
   return (
     !ctx.paused &&
+    !ctx.filtered &&
     !ctx.browsing &&
     !ctx.exactProduct &&
     route(ctx.text, ctx.action, ctx.active) === 'model'
@@ -823,6 +856,10 @@ export function prepare(
     action,
     event,
     active,
+    filtered:
+      !action &&
+      /\b(all|colours|colors|sizes|show)\b/.test(norm(text)) &&
+      namedProducts(s, norm(text)).size > 0,
     browsing: !action && !!browse(s, text, !!active),
     exactProduct: s.products.some(
       (p) =>

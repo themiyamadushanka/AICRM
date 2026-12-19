@@ -152,7 +152,7 @@ function App() {
     queryKey: [path],
     queryFn: () => api(path),
     enabled: !!me && !me.reset,
-    refetchInterval: view === 'Conversations' ? 6000 : 60000,
+    refetchInterval: view === 'Integrations' ? 8000 : view === 'Conversations' ? 6000 : 60000,
   })
   const s = data.data
   async function act(body: any, message = 'Saved') {

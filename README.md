@@ -78,3 +78,9 @@ The webhook acknowledges callbacks immediately. The graph commits the action and
 - FINALIZE replaces an order confirmation, cancellation or handoff prompt with the outcome. An order receipt keeps a tracking action. Telegram's native contact and location keyboards require separate messages.
 
 For more than three matches, tap a row on the paginated price list to open the full product and photos. Previous and Next update the list in place. The seller transcript retains the shopping events even when Telegram shows only the latest view.
+
+### WhatsApp test worker
+
+Run one private Railway service per seller from /whatsapp with Node 22+, npm ci, node index.mjs and a persistent /data volume. No public port is needed. Use Integrations → WhatsApp to configure the bot number, permitted numbers and delay range (0–30 seconds). Generate a worker key once and set STORE_ID and WORKER_KEY as private worker variables. Never publish these or the pairing QR. Select Link with QR, then use WhatsApp → Linked devices on the specified phone. Revoke the linked device on the phone to log out.
+
+The worker uses unofficial Baileys. It ignores group chats and unknown senders. A block overrides an allow, and an empty list permits no one. Delay jitter is for reply pacing only. Quick replies are attempted for up to three choices. Longer menus use numbered replies. Native rendering depends on the client. This test connector does not provide manual seller replies, outbound campaigns or delivery guarantees. The worker calls the AICRM production domain in index.mjs.

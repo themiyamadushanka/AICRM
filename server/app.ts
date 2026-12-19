@@ -1,3 +1,4 @@
+import { bridge, config } from './whatsapp.js'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie'
@@ -128,6 +129,28 @@ app.post('/api/password', async (c) => {
   setCookie(c, 'relay', 'out', cookie)
   return c.json({ ok: true })
 })
+app.post('/api/hook/wa/:key', async (c) =>
+  c.json(await bridge(c.req.param('key'), c.req.header('x-worker-key') || '', await c.req.json())),
+)
+app.post('/api/whatsapp', async (c) => {
+  const key = c.get('user').store_id,
+    b = await c.req.json<any>()
+  const token = b.rotate ? crypto.randomUUID() + crypto.randomUUID() : undefined
+  await store(key, (s) => {
+    const old = s.settings.wa || {}
+    const next = config.parse(b)
+    if (old.number && old.number !== next.number)
+      check(token, 'Rotate worker key to change the linked number')
+    s.settings.wa = {
+      ...old,
+      ...next,
+      digest: token ? hash(token) : old.digest,
+      pairUntil: b.pair ? Date.now() + 120000 : 0,
+      qr: null,
+    }
+  })
+  return c.json({ key, token })
+})
 app.post('/api/hook/:link', async (c) => {
   await hook(
     c.req.param('link'),
@@ -227,6 +250,16 @@ app.get('/api/store', async (c) =>
         } = s
         return {
           ...safe,
+          settings: {
+            ...s.settings,
+            wa: s.settings.wa
+              ? {
+                  ...s.settings.wa,
+                  digest: undefined,
+                  qr: s.settings.wa.pairUntil > Date.now() ? s.settings.wa.qr : null,
+                }
+              : undefined,
+          },
           bot: channel_connections.map(({ token, secret, ...b }) => b)[0],
           pricing: (await q('select data from model_pricing'))[0].data,
         }
@@ -346,7 +379,7 @@ app.post('/api/action', async (c) => {
           'Currency locked after adding products',
         )
         s.name = data.name
-        s.settings = data
+        s.settings = { ...data, wa: s.settings.wa }
       }
       if (op === 'delete') {
         get(s.knowledge_documents, b.id)

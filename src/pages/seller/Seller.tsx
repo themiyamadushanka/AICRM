@@ -1,3 +1,4 @@
+import { api } from '../../lib/ui'
 import { useState, useEffect, useRef } from 'react'
 import { Plus, Send, RotateCcw, MessageCircle, Pause, Play, BookOpen, Plug } from 'lucide-react'
 import {
@@ -548,7 +549,8 @@ export function Seller(props) {
               ))}
             </div>
           </div>
-          {['WhatsApp', 'Instagram', 'Messenger'].map((name) => (
+          {<WhatsApp current={s.settings.wa} pending={pending} />}
+          {['Instagram', 'Messenger'].map((name) => (
             <div className="panel pad" key={name}>
               <h2 className="inline">
                 <Plug />
@@ -631,5 +633,114 @@ export function Seller(props) {
         </>
       )}
     </>
+  )
+}
+
+function WhatsApp({ current, pending }) {
+  const [d, set] = useState<any>({
+    number: current?.number || '',
+    enabled: current?.enabled ?? false,
+    buttons: current?.buttons ?? true,
+    min: current?.min ?? 1,
+    max: current?.max ?? 3,
+    allowed: current?.allowed.join('\n') || '',
+    blocked: current?.blocked.join('\n') || '',
+  })
+  const [msg, show] = useState('')
+  const [busy, wait] = useState(false)
+  const numbers = (x: string) => [...new Set(x.split(/[\s,]+/).filter(Boolean))]
+  async function save(pair = false, rotate = false) {
+    if (rotate && !confirm('Replace your worker key? Existing workers will stop until updated.'))
+      return
+    wait(true)
+    try {
+      const r = await api('whatsapp', {
+        ...d,
+        allowed: numbers(d.allowed),
+        blocked: numbers(d.blocked),
+        min: Number(d.min),
+        max: Number(d.max),
+        pair,
+        rotate,
+      })
+      show(
+        r.token
+          ? 'Private worker settings (shown once)\nSTORE_ID=' + r.key + '\nWORKER_KEY=' + r.token
+          : pair
+            ? 'Waiting for the worker. Open Linked devices on your bot phone.'
+            : 'Saved',
+      )
+    } catch (e: any) {
+      show(e.message)
+    } finally {
+      wait(false)
+    }
+  }
+  const live = Date.now() - current?.seen < 100000
+  return (
+    <div className="panel pad stack">
+      <h2 className="inline">
+        <Plug /> WhatsApp{' '}
+        <Badge>
+          {!current?.enabled ? 'Disabled' : live ? current.state : 'Waiting for worker'}
+        </Badge>
+      </h2>
+      <p>
+        Baileys · Unofficial connection. Use a test account. WhatsApp may restrict it. Only
+        permitted direct chats get replies.
+      </p>
+      <Field
+        d={d}
+        set={set}
+        k="number"
+        label="Bot phone with country code"
+        placeholder="+12345678900"
+      />
+      <Field
+        d={d}
+        set={set}
+        k="allowed"
+        type="textarea"
+        label="Allowed numbers · one per line, empty blocks everyone"
+      />
+      <Field
+        d={d}
+        set={set}
+        k="blocked"
+        type="textarea"
+        label="Blocked numbers · overrides allowed"
+      />
+      <div className="grid2">
+        <Field d={d} set={set} k="min" label="Min delay (s)" type="number" />
+        <Field d={d} set={set} k="max" label="Max delay (s)" type="number" />
+      </div>
+      <Field
+        d={d}
+        set={set}
+        k="buttons"
+        label="Quick replies with numbered fallback"
+        type="checkbox"
+      />
+      <Field d={d} set={set} k="enabled" label="Enable WhatsApp" type="checkbox" />
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={busy || pending} onClick={() => save()}>
+          Save WhatsApp
+        </Button>
+        <Button disabled={busy || !d.enabled} onClick={() => save(true)}>
+          Link with QR
+        </Button>
+      </div>
+      {current?.qr && current.pairUntil > Date.now() && (
+        <img alt="Scan privately from WhatsApp Linked devices" src={current.qr} width={280} />
+      )}
+      <details>
+        <summary>Worker setup</summary>
+        <p>One persistent worker per store. Only replace the key when setting up a new worker.</p>
+        <Button variant="outline" disabled={busy} onClick={() => save(false, true)}>
+          Generate worker key
+        </Button>
+      </details>
+      {msg && <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{msg}</p>}
+    </div>
   )
 }

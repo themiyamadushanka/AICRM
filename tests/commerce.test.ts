@@ -516,6 +516,70 @@ it('edits menus, photo captions, cart, checkout, retries and pagination without 
   expect(lastView().data.text).toBe(list.data.text)
   expect((await ok('store')).token_usage).toHaveLength(usage)
 }, 30000)
+it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', async () => {
+  const bot = '+12025550100',
+    from = '+12025550101'
+  const cfg = {
+    number: bot,
+    allowed: [from],
+    blocked: [],
+    min: 1,
+    max: 3,
+    enabled: true,
+    buttons: true,
+  }
+  const { token } = await ok('whatsapp', { ...cfg, rotate: true })
+  const { bridge } = await import('../server/whatsapp.js')
+  const input = { bot, from, text: 'menu', id: 'first' }
+  await expect(bridge(key, 'wrong', input)).rejects.toThrow()
+  await expect(bridge(key, token, { ...input, from: '+12025550102' })).rejects.toThrow()
+  const [menu] = (await bridge(key, token, input)).replies!
+  expect(menu.buttons.length).toBeGreaterThan(1)
+  expect((await bridge(key, token, input)).replies).toHaveLength(0)
+  const choice = menu.buttons.find((b) => b.text === 'View cart')!.id
+  expect(
+    (await bridge(key, token, { bot, from, id: 'second', choice })).replies![0].text,
+  ).toContain('empty')
+  await ok('whatsapp', { ...cfg, blocked: [from] })
+  await expect(bridge(key, token, input)).rejects.toThrow()
+})
+it('keeps named Reef styles and small sizes together across colours', async () => {
+  const { answer } = await import('../server/ai/graph/index.js')
+  await store(key, (s) => {
+    const t = add(s.conversations, {
+      channel: 'search-test',
+      customer: add(s.customers, { channel: 'search-test' }).id,
+    })
+    for (const name of ['Reef Solid Crew T-Shirt', 'Palm Solid Crew T-Shirt']) {
+      const p = add(s.products, { name, active: true, search: name + ' all colours small' })
+      for (const size of ['S', 'M', 'L'])
+        for (const colour of ['Olive', 'Black'])
+          add(s.product_variants, {
+            product: p.id,
+            active: true,
+            price: 10000,
+            stock: 4,
+            colour,
+            size,
+          })
+    }
+    for (const text of [
+      'Yeah small reef solid t shirt all colours show me',
+      'Reef Solid Crew T-Shirt small size all products',
+    ]) {
+      const results = answer(s, t, text)
+      expect(results, JSON.stringify(results)).toHaveLength(2)
+      expect(
+        results.every(
+          (x) => x.text.includes('Reef Solid Crew T-Shirt') && x.text.includes('· S is'),
+        ),
+      ).toBe(true)
+    }
+    throw new Error('fixture rollback')
+  }).catch((e) => {
+    if (e.message !== 'fixture rollback') throw e
+  })
+})
 it('enforces explicit admin suspension and session invalidation', async () => {
   const seller = (await ok('store')).id
   cookie = admin
