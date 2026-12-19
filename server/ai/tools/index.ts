@@ -107,7 +107,25 @@ export function commerce(s: Store, thread: any, sandbox = false) {
     s.cart_items = s.cart_items.filter((x) => x !== i)
     return summary()
   }
-  const latest = () => s.orders.filter((o) => o.customer === customer.id).at(-1)
+  const recentOrders = () =>
+    s.orders
+      .filter((o) => o.customer === customer.id)
+      .sort(
+        (a, b) =>
+          String(b.date).localeCompare(String(a.date)) || s.orders.indexOf(b) - s.orders.indexOf(a),
+      )
+  const orderStatus = (order: any) => ({
+    id: order.id,
+    ref: order.ref,
+    status: order.status,
+    paid: order.paid,
+    total: order.total,
+    date: order.date,
+    items: s.order_items
+      .filter((item) => item.order === order.id)
+      .map(({ name, option, quantity, price }) => ({ name, option, quantity, price })),
+    payment: s.payments.find((payment) => payment.order === order.id)?.status || 'Unpaid',
+  })
   const catalog = () => s.product_variants.filter((v) => available(s, v))
   const actions: Record<string, (a: any) => any> = {
     list_categories: () =>
@@ -202,9 +220,18 @@ export function commerce(s: Store, thread: any, sandbox = false) {
       actions.clear_cart({})
       return order
     },
-    get_order_status: latest,
+    get_order_status: ({ key }) => {
+      const orders = recentOrders()
+      if (!key) return orders.length ? orderStatus(orders[0]) : null
+      const order = orders.find((o) => o.id === key || o.ref.toLowerCase() === key.toLowerCase())
+      return order ? orderStatus(order) : null
+    },
+    list_recent_orders: () =>
+      recentOrders()
+        .slice(0, 5)
+        .map(({ id, ref, status, date, total, paid }) => ({ id, ref, status, date, total, paid })),
     request_order_cancellation: () => {
-      const o = latest()
+      const o = recentOrders()[0]
       if (o) o.cancelRequested = true
       thread.paused = true
       return o
@@ -214,8 +241,33 @@ export function commerce(s: Store, thread: any, sandbox = false) {
       return true
     },
   }
-  const tools = Object.entries(actions).map(([name, fn]) =>
-    tool(async (a: any) => JSON.stringify(fn(a)), {
+  const execute = (name: string, args: any = {}) => {
+    const started = Date.now()
+    try {
+      const result = actions[name](input.parse(args))
+      console.info(
+        JSON.stringify({
+          event: 'commerce.tool',
+          name,
+          ok: true,
+          durationMs: Date.now() - started,
+        }),
+      )
+      return result
+    } catch (error) {
+      console.warn(
+        JSON.stringify({
+          event: 'commerce.tool',
+          name,
+          ok: false,
+          durationMs: Date.now() - started,
+        }),
+      )
+      throw error
+    }
+  }
+  const tools = Object.keys(actions).map((name) =>
+    tool(async (a: any) => JSON.stringify(execute(name, a)), {
       name,
       description: name.replaceAll('_', ' '),
       schema: input,
@@ -226,6 +278,6 @@ export function commerce(s: Store, thread: any, sandbox = false) {
     checkout,
     lines,
     cart,
-    run: (name: string, a: any = {}) => actions[name](input.parse(a)),
+    run: execute,
   }
 }

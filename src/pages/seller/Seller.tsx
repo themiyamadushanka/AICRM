@@ -682,7 +682,13 @@ function WhatsApp({ current, pending }) {
       <h2 className="inline">
         <Plug /> WhatsApp{' '}
         <Badge>
-          {!current?.enabled ? 'Disabled' : live ? current.state : 'Waiting for worker'}
+          {!current?.enabled
+            ? 'Disabled'
+            : live
+              ? current.state
+              : current?.state
+                ? 'Worker offline'
+                : 'Waiting for worker'}
         </Badge>
       </h2>
       <p>

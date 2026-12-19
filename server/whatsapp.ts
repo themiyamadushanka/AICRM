@@ -4,6 +4,30 @@ import { store, query, check, add, id, get } from './db.js'
 import { prepare, respond } from './ai/graph/index.js'
 import { bytes } from './integrations/telegram/index.js'
 const phone = z.string().regex(/^\+[1-9]\d{7,14}$/)
+const menuText = (value: string) =>
+  value
+    .replace(/^\s*\d+[.)-]\s*/, '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+function menuChoice(items: any[], text: string) {
+  const wanted = menuText(text)
+  const exact = items.filter((item) => menuText(item.title) === wanted)
+  if (exact.length === 1) return exact[0]
+  const alias = (pattern: RegExp, title: string) =>
+    pattern.test(wanted) ? items.filter((item) => menuText(item.title) === title) : []
+  for (const match of [
+    alias(
+      /^(?:next|next page|more|show more|show me more|see more|more products|more items)$/,
+      'next',
+    ),
+    alias(/^(?:previous|previous page|back|go back)$/, 'previous'),
+    alias(/^(?:cart|my cart|show my cart|show me my cart|view my cart|open my cart)$/, 'view cart'),
+  ]) {
+    if (match.length === 1) return match[0]
+  }
+  return undefined
+}
 export const config = z
   .object({
     number: phone,
@@ -31,7 +55,16 @@ export async function bridge(key: string, token: string, b: any) {
   if (b.op === 'status') {
     if (b.state && (w.state !== b.state || b.qr || Date.now() - (w.seen || 0) > 60000)) {
       const state = z
-        .enum(['Waiting', 'Scan QR', 'Connected', 'Disconnected', 'Wrong account', 'Logged out'])
+        .enum([
+          'Waiting',
+          'Restoring session',
+          'Scan QR',
+          'Connected',
+          'Reconnecting',
+          'Disconnected',
+          'Wrong account',
+          'Logged out',
+        ])
         .parse(b.state)
       await store(
         key,
@@ -68,6 +101,13 @@ export async function bridge(key: string, token: string, b: any) {
   }
   const n = phone.parse(b.from)
   check(b.bot === w.number && permitted(w, n), 'Restricted', 403)
+  console.info(
+    JSON.stringify({
+      event: 'whatsapp.incoming',
+      interactive: !!b.choice,
+      hasText: !!b.text,
+    }),
+  )
   const channel = 'wa:' + w.number
   const event = channel + ':' + hash(n + ':' + z.string().min(1).max(128).parse(b.id))
   const ctx = await store(
@@ -85,11 +125,15 @@ export async function bridge(key: string, token: string, b: any) {
           .trim(),
         action = ''
       const numeric = menu?.items.length && /^[1-9]\d?$/.test(text)
-      if (b.choice || numeric) {
-        const item = b.choice
-          ? menu?.items.find((x) => x.id === b.choice)
-          : menu.items[Number(text) - 1]
-        if (!item || menu.until < Date.now() || menu.revision !== thread.revision) return
+      const currentMenu =
+        menu && menu.until >= Date.now() && menu.revision === thread.revision ? menu : undefined
+      const item = b.choice
+        ? currentMenu?.items.find((x) => x.id === b.choice)
+        : numeric
+          ? currentMenu?.items[Number(text) - 1]
+          : menuChoice(currentMenu?.items || [], text)
+      if (b.choice || numeric || item) {
+        if (!item) return
         text = item.title
         action = item.action
       }
@@ -102,7 +146,15 @@ export async function bridge(key: string, token: string, b: any) {
     { event },
   )
   if (!ctx) return { replies: [] }
+  const started = Date.now()
   const replies = await respond(ctx)
+  console.info(
+    JSON.stringify({
+      event: 'whatsapp.processed',
+      replies: replies.length,
+      durationMs: Date.now() - started,
+    }),
+  )
   const output = await store(
     key,
     (s) => {

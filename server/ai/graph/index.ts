@@ -32,7 +32,7 @@ const menu = [
   btn('New arrivals'),
   btn('Special offers'),
   btn('View cart'),
-  btn('Track order'),
+  btn('Order status', 'Track order'),
   btn('Contact support'),
 ]
 const norm = (s: string) =>
@@ -107,11 +107,17 @@ function editField(q: string) {
   )
   return m ? (m[1] === 'address' ? 'address' : 'payment') : ''
 }
+const orderStatusRequest = (q: string) =>
+  /^(?:(?:track|check|show|view|get) (?:my )?orders?(?: status)?|orders?(?: status)?|status (?:of )?(?:my )?orders?|where (?:is|s) (?:my )?orders?)$/.test(
+    q,
+  ) ||
+  (/\border\b/.test(q) && /\b(status|track|where|update)\b/.test(q))
 function route(text: string, action: string, active: boolean) {
   if (action || editField(norm(text)) || /^(ආයුබෝවන්|வணக்கம்)$/u.test(text.trim())) return 'direct'
   if (
     active ||
-    /^(hi|hey|hello|ayubowan|thanks|thank you|thanks a lot|thank you so much|ty|start|cart|checkout|track|help|support|menu|shop|categories|orders|confirm order|cancel checkout|edit details|browse categories|view cart|clear cart|new arrivals|special offers|track order|contact support|continue shopping)$|^(add |give me |change |remove |clear |delete |show my cart|cancel (my )?order|compare|set quantity)/i.test(
+    orderStatusRequest(norm(text)) ||
+    /^(hi|hey|hello|ayubowan|thanks|thank you|thanks a lot|thank you so much|ty|start|cart|checkout|track|help|support|menu|shop|categories|orders|confirm order|cancel checkout|edit details|browse categories|view cart|clear cart|new arrivals|special offers|track order|order status|contact support|continue shopping)$|^(add |give me |change |remove |clear |delete |show my cart|cancel (my )?order|compare|set quantity)/i.test(
       norm(text),
     )
   )
@@ -204,17 +210,46 @@ export function answer(s: Store, t: any, text: string, action = '', ai: any = {}
     run('request_human_support')
     return say('I’ve asked the team to join this conversation.', [], [], undefined, 'handoff')
   }
-  if (/^((track|where is|status of)( my)?( order)?|orders)$/.test(q) || ai.intent === 'track') {
-    const o = run('get_order_status')
+  if (
+    orderStatusRequest(q) ||
+    action === 'Track order' ||
+    action === 'Order status' ||
+    action.startsWith('order:') ||
+    ai.intent === 'track'
+  ) {
+    const ref = raw.match(/\bRL-[A-Z0-9]{1,32}\b/i)?.[0]
+    const selected = action.startsWith('order:') ? action.slice(6) : ref
+    const o = run('get_order_status', selected ? { key: selected } : {})
+    const recent = run('list_recent_orders').filter((order: any) => order.id !== o?.id)
     return say(
       o
-        ? 'Your order ' +
-            o.ref +
-            ' is ' +
-            o.status.toLowerCase() +
-            '. Payment is ' +
-            (o.paid ? 'complete.' : 'pending.')
-        : 'You don’t have any orders yet.',
+        ? [
+            'Order ' + o.ref,
+            ...o.items.map(
+              (item: any) =>
+                item.name +
+                (item.option ? ' · ' + item.option : '') +
+                ' × ' +
+                item.quantity +
+                ' — ' +
+                money(item.price * item.quantity),
+            ),
+            'Total: ' + money(o.total),
+            'Payment: ' + o.payment,
+            'Status: ' + o.status,
+          ].join('\n')
+        : recent.length
+          ? 'Please choose one of your recent orders to see its status.'
+          : 'You don’t have any orders yet.',
+      !selected && recent.length
+        ? [
+            ...(o ? [btn('Latest · ' + o.ref, 'order:' + o.id)] : []),
+            ...recent.slice(0, 4).map((order: any) => btn(order.ref, 'order:' + order.id)),
+          ]
+        : [],
+      [],
+      undefined,
+      'order',
     )
   }
   if (/^(hi|hey|hello|start|menu|ayubowan)$/.test(q) || /^(ආයුබෝවන්|வணக்கம்)/u.test(raw))
@@ -878,5 +913,29 @@ export function prepare(
 }
 export async function respond(ctx: any) {
   if (ctx.paused) return []
-  return (await graph.invoke({ ctx }, { recursionLimit: 5 })).result
+  const started = Date.now(),
+    channel =
+      ctx.channel === 'play' ? 'play' : ctx.channel.startsWith('wa:') ? 'whatsapp' : 'telegram'
+  console.info(JSON.stringify({ event: 'assistant.processing', channel }))
+  try {
+    const result = (await graph.invoke({ ctx }, { recursionLimit: 5 })).result
+    console.info(
+      JSON.stringify({
+        event: 'assistant.completed',
+        channel,
+        replies: result.length,
+        durationMs: Date.now() - started,
+      }),
+    )
+    return result
+  } catch (error) {
+    console.warn(
+      JSON.stringify({
+        event: 'assistant.failed',
+        channel,
+        durationMs: Date.now() - started,
+      }),
+    )
+    throw error
+  }
 }

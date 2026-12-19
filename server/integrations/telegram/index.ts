@@ -299,6 +299,7 @@ async function receive(linkId: string, secret: string, u: any) {
     await ack
     return
   }
+  console.info(JSON.stringify({ event: 'telegram.incoming', interactive: !!cb, hasText: !!m.text }))
   try {
     if (!job.replies && requiresModel(job.ctx))
       void api(open(link.token), 'sendChatAction', { chat_id: chat, action: 'typing' }).catch(
@@ -372,6 +373,7 @@ async function receive(linkId: string, secret: string, u: any) {
       { event },
     )
   } catch (e) {
+    console.warn(JSON.stringify({ event: 'telegram.delivery.failed', stage: job.stage }))
     await store(
       key,
       (s) => {

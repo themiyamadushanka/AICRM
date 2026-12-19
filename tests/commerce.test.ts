@@ -200,14 +200,15 @@ it('routes Telegram messages, switches images, compares, checks out and rejects 
   const hello = await send('hi')
   expect(hello.text).toBe('Hi Ana!')
   expect(hello.buttons).toEqual([])
+  expect((await send('menu')).buttons.some((b) => b.title === 'Order status')).toBe(true)
   expect(outbound.filter((x) => x.action === 'typing')).toHaveLength(0)
   const red = await send('Show me red T-shirts'),
     black = await send('Show me the black version')
   expect(outbound.filter((x) => x.action === 'typing')).toHaveLength(2)
   const timings = await store(key, (s) => s.background_jobs.map((j) => j.perf), false)
-  expect(timings.map((t) => t.azureCalls.length)).toEqual([0, 1, 1])
-  expect(timings[1].reasoning).toBe(20)
-  expect(timings[1].productSearch).toBeUndefined()
+  expect(timings.map((t) => t.azureCalls.length)).toEqual([0, 0, 1, 1])
+  expect(timings[2].reasoning).toBe(20)
+  expect(timings[2].productSearch).toBeUndefined()
   const request = modelRequests.at(-1)
   const input = JSON.parse(request.input.slice(request.input.indexOf('{')))
   expect(input.style.instructions).toContain('Ask about the occasion')
@@ -244,6 +245,12 @@ it('routes Telegram messages, switches images, compares, checks out and rejects 
   const s = await ok('store')
   expect(s.orders).toHaveLength(1)
   expect(s.product_variants.find((v) => v.colour === 'Black').stock).toBe(1)
+  const orderStatus = await send('Where is my order?')
+  expect(orderStatus.text).toContain(s.orders[0].ref)
+  expect(orderStatus.text).toContain('Oversized T-shirt')
+  expect(orderStatus.text).toContain('Total: LKR 2,700')
+  expect(orderStatus.text).toContain('Payment: Unpaid')
+  expect(orderStatus.text).toContain('Status: Pending')
   expect(s.balance).toBe(99700)
   expect(s.token_usage[0].reasoning).toBe(20)
   expect(s.token_ledger.length).toBe(5)
@@ -530,16 +537,162 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   }
   const { token } = await ok('whatsapp', { ...cfg, rotate: true })
   const { bridge } = await import('../server/whatsapp.js')
+  await action('products', {
+    name: 'WhatsApp menu test',
+    variants: Array.from({ length: 4 }, (_, i) => ({
+      colour: 'Shade ' + (i + 1),
+      sku: 'wa-' + (i + 1),
+      price: 125000,
+      stock: 3,
+    })),
+  })
   const input = { bot, from, text: 'menu', id: 'first' }
   await expect(bridge(key, 'wrong', input)).rejects.toThrow()
   await expect(bridge(key, token, { ...input, from: '+12025550102' })).rejects.toThrow()
   const [menu] = (await bridge(key, token, input)).replies!
   expect(menu.buttons.length).toBeGreaterThan(1)
+  expect(menu.buttons.some((b) => b.text === 'Order status')).toBe(true)
   expect((await bridge(key, token, input)).replies).toHaveLength(0)
   const choice = menu.buttons.find((b) => b.text === 'View cart')!.id
   expect(
     (await bridge(key, token, { bot, from, id: 'second', choice })).replies![0].text,
   ).toContain('empty')
+  await bridge(key, token, { bot, from, text: 'menu', id: 'third' })
+  expect(
+    (await bridge(key, token, { bot, from, text: 'show me my cart', id: 'fourth' })).replies![0]
+      .text,
+  ).toContain('empty')
+  const firstPage = await bridge(key, token, {
+    bot,
+    from,
+    text: 'New arrivals',
+    id: 'fifth',
+  })
+  expect(firstPage.replies![0].text).toContain('Products · 1 /')
+  expect(
+    (
+      await bridge(key, token, {
+        bot,
+        from,
+        text: 'Show me more',
+        id: 'sixth',
+      })
+    ).replies![0].text,
+  ).toContain('Products · 2 /')
+  const secondPage = await bridge(key, token, {
+    bot,
+    from,
+    text: 'Previous',
+    id: 'seventh',
+  })
+  expect(secondPage.replies![0].text).toContain('Products · 1 /')
+  const productChoice = secondPage.replies![0].buttons.find((b) => b.text.startsWith('1. '))!
+  const product = await bridge(key, token, {
+    bot,
+    from,
+    choice: productChoice.id,
+    id: 'eighth',
+  })
+  expect(product.replies![0].text).toContain('WhatsApp menu test')
+  const addButton = product.replies![0].buttons.find((b) => b.text === 'Add to cart')!
+  const added = await bridge(key, token, {
+    bot,
+    from,
+    choice: addButton.id,
+    id: 'ninth',
+  })
+  expect(added.replies![0].text).toContain('WhatsApp menu test')
+  expect(added.replies![0].text).toContain('× 1')
+  const checkout = await bridge(key, token, {
+    bot,
+    from,
+    text: 'Checkout',
+    id: 'tenth',
+  })
+  expect(checkout.replies![0].text).toContain('name')
+  await bridge(key, token, { bot, from, text: 'Ana Smith', id: 'eleventh' })
+  await bridge(key, token, { bot, from, text: '0771234567', id: 'twelfth' })
+  await bridge(key, token, { bot, from, text: '12 Main Road', id: 'thirteenth' })
+  const payment = await bridge(key, token, {
+    bot,
+    from,
+    text: 'Cash on delivery',
+    id: 'fourteenth',
+  })
+  const confirm = payment.replies![0].buttons.find((b) => b.text === 'Confirm order')!
+  const placed = await bridge(key, token, {
+    bot,
+    from,
+    choice: confirm.id,
+    id: 'fifteenth',
+  })
+  expect(placed.replies![0].text).toContain('Order received')
+  const waOrder = await store(key, (s) => {
+    const customer = s.customers.find((c) => c.channel === 'wa:' + bot && c.external === from)
+    const order = s.orders.find((o) => o.customer === customer.id)
+    const older = add(s.orders, {
+      customer: customer.id,
+      ref: 'RL-OLDER1',
+      status: 'Delivered',
+      paid: true,
+      total: 250000,
+      date: '2025-01-01T00:00:00.000Z',
+    })
+    add(s.order_items, {
+      order: older.id,
+      name: 'Older WhatsApp order item',
+      option: 'Black · M',
+      quantity: 1,
+      price: 250000,
+    })
+    add(s.payments, { order: older.id, status: 'Paid' })
+    const other = add(s.customers, { channel: 'wa:' + bot, external: '+12025550109' })
+    const privateOrder = add(s.orders, {
+      customer: other.id,
+      ref: 'RL-PRIVATE1',
+      status: 'Pending',
+      paid: false,
+      total: 990000,
+    })
+    add(s.order_items, {
+      order: privateOrder.id,
+      name: 'Private customer item',
+      option: '',
+      quantity: 1,
+      price: 990000,
+    })
+    return order
+  })
+  const status = await bridge(key, token, {
+    bot,
+    from,
+    text: 'Where is my order?',
+    id: 'sixteenth',
+  })
+  expect(status.replies![0].text).toContain(waOrder.ref)
+  expect(status.replies![0].text).toContain('WhatsApp menu test')
+  expect(status.replies![0].text).toContain('Total: LKR 1,450')
+  expect(status.replies![0].text).toContain('Payment: Unpaid')
+  expect(status.replies![0].text).toContain('Status: Pending')
+  const olderOrder = status.replies![0].buttons.find((b) => b.text === 'RL-OLDER1')!
+  const olderStatus = await bridge(key, token, {
+    bot,
+    from,
+    choice: olderOrder.id,
+    id: 'seventeenth',
+  })
+  expect(olderStatus.replies![0].text).toContain('Older WhatsApp order item')
+  expect(olderStatus.replies![0].text).toContain('Payment: Paid')
+  expect(olderStatus.replies![0].text).toContain('Status: Delivered')
+  const privateStatus = await bridge(key, token, {
+    bot,
+    from,
+    text: 'Order status RL-PRIVATE1',
+    id: 'eighteenth',
+  })
+  expect(privateStatus.replies![0].text).not.toContain('Private customer item')
+  expect(privateStatus.replies![0].text).not.toContain('RL-PRIVATE1')
+  expect(waOrder.ref).toMatch(/^RL-/)
   await ok('whatsapp', { ...cfg, blocked: [from] })
   await expect(bridge(key, token, input)).rejects.toThrow()
 })

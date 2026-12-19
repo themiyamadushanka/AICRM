@@ -1,1 +1,16 @@
-{"private":true,"type":"module","dependencies":{"baileys":"^7.2.4","pino":"^10.4.0","qrcode":"^1.5.4"},"engines":{"node":">=22"},"scripts":{"start":"node index.mjs"}}
+{
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "baileys": "^7.2.4",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node index.mjs",
+    "test": "node --test session.persistence.mjs"
+  }
+}
