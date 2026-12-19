@@ -9,20 +9,45 @@ import qr from 'qrcode'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { randomInt } from 'node:crypto'
 import { mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises'
-import { sessionDirectory } from './session.mjs'
+import { hasSessionCredentials, sessionDirectory } from './session.mjs'
 const { STORE_ID, WORKER_KEY } = process.env
 if (!STORE_ID || !WORKER_KEY) throw Error('Configure STORE_ID and WORKER_KEY')
 const log = (event, details = {}) =>
   console.info(JSON.stringify({ event, ...details, at: new Date().toISOString() }))
+const diagnostic = (error) => ({
+  name: error?.name,
+  code: error?.code || error?.cause?.code,
+  status: error?.status || error?.output?.statusCode,
+  message: String(error?.message || 'Unknown error')
+    .replace(/https?:\/\/\S+/gi, '[url]')
+    .replace(/\b\d{7,15}\b/g, '[number]')
+    .replace(/(?:WORKER_KEY|STORE_ID)=\S+/g, '[redacted]')
+    .slice(0, 240),
+})
 const api = async (data) => {
-  const res = await fetch('https://aicrm-woad.vercel.app/api/hook/wa/' + STORE_ID, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-worker-key': WORKER_KEY },
-    body: JSON.stringify(data),
-    signal: AbortSignal.timeout(35000),
-  })
-  if (!res.ok) throw Error('Bridge HTTP ' + res.status)
-  return res.json()
+  const started = Date.now()
+  try {
+    const res = await fetch('https://aicrm-woad.vercel.app/api/hook/wa/' + STORE_ID, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-worker-key': WORKER_KEY },
+      body: JSON.stringify(data),
+      signal: AbortSignal.timeout(35000),
+    })
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}))
+      const error = new Error(body.error || 'Bridge request failed')
+      Object.assign(error, { status: res.status })
+      throw error
+    }
+    return await res.json()
+  } catch (error) {
+    log('whatsapp.api.failed', {
+      operation: data.op || 'message',
+      ...diagnostic(error),
+      durationMs: Date.now() - started,
+    })
+    throw error
+  }
 }
 const status = (state, qr) => api({ op: 'status', state, qr })
 const phone = (jid) => (/^\d+@s\.whatsapp\.net$/.test(jid || '') ? '+' + jid.split('@')[0] : null)
@@ -66,7 +91,7 @@ async function handle(sock, m) {
         })
         captioned ||= caption
       } catch (error) {
-        log('whatsapp.delivery.failed', { type: 'image', code: error?.output?.statusCode })
+        log('whatsapp.delivery.failed', { type: 'image', ...diagnostic(error) })
       }
     }
     if (captioned && !r.buttons.length) continue
@@ -81,7 +106,10 @@ async function handle(sock, m) {
         })
         continue
       } catch {
-        log('whatsapp.delivery.interactive_failed', { type: 'reply-buttons' })
+        log('whatsapp.delivery.interactive_failed', {
+          type: 'reply-buttons',
+          ...diagnostic(error),
+        })
         textMenu = true
       }
     }
@@ -117,7 +145,7 @@ async function handle(sock, m) {
       } catch (error) {
         log('whatsapp.delivery.interactive_failed', {
           type: 'list',
-          code: error?.output?.statusCode,
+          ...diagnostic(error),
         })
         textMenu = true
       }
@@ -138,7 +166,7 @@ async function handle(sock, m) {
     try {
       await sock.sendMessage(jid, { text: body })
     } catch (error) {
-      log('whatsapp.delivery.failed', { type: 'text', code: error?.output?.statusCode })
+      log('whatsapp.delivery.failed', { type: 'text', ...diagnostic(error) })
       throw error
     }
   }
@@ -158,12 +186,17 @@ async function connect(config) {
     log('whatsapp.session.repair_requested')
   }
   const { state, saveCreds } = await useMultiFileAuthState(dir)
-  log('whatsapp.session.credentials', { registered: state.creds.registered })
-  if (!state.creds.registered && !config.pair) {
+  const sessionPresent = hasSessionCredentials(state.creds)
+  log('whatsapp.session.credentials', {
+    registered: !!state.creds.registered,
+    hasIdentity: !!state.creds.me?.id,
+    sessionPresent,
+  })
+  if (!sessionPresent && !config.pair) {
     await status('Waiting')
     return null
   }
-  if (state.creds.registered) await status('Restoring session')
+  if (sessionPresent) await status('Restoring session')
   const sock = make({
     auth: state,
     logger: pino({ level: 'silent' }),
@@ -174,12 +207,28 @@ async function connect(config) {
   let ready = false,
     revokedSession = false,
     wrongAccount = false,
+    credentialSaveFailed = false,
     readyAt = 0,
     queue = Promise.resolve(),
     credentialWrites = Promise.resolve()
+  const persistCredentials = async () => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        await saveCreds()
+        credentialSaveFailed = false
+        log('whatsapp.session.saved')
+        return
+      } catch (error) {
+        credentialSaveFailed = true
+        log('whatsapp.session.save_failed', { ...diagnostic(error), attempt })
+        if (attempt === 3) throw error
+        await sleep(250 * attempt)
+      }
+    }
+  }
   sock.ev.on('creds.update', () => {
-    credentialWrites = credentialWrites.then(saveCreds).catch((error) => {
-      log('whatsapp.session.save_failed', { code: error?.code })
+    credentialWrites = credentialWrites.then(persistCredentials).catch((error) => {
+      log('whatsapp.session.persistence_failed', diagnostic(error))
     })
   })
   sock.ev.on('messages.upsert', ({ messages, type }) => {
@@ -188,29 +237,30 @@ async function connect(config) {
       queue = queue
         .then(() => handle(sock, m))
         .catch((error) => {
-          log('whatsapp.message.failed', { code: error?.output?.statusCode })
+          log('whatsapp.message.failed', diagnostic(error))
         })
   })
   const connectedDuration = await new Promise((resolve) => {
     const timer = setInterval(async () => {
       try {
         const c = await status(ready ? 'Connected' : undefined)
-        if (
-          !c.enabled ||
-          c.number !== config.number ||
-          (!ready && !c.pair && !state.creds.registered)
-        )
+        if (!c.enabled || c.number !== config.number || (!ready && !c.pair && !sessionPresent))
           sock.end(undefined)
-      } catch {
-        sock.end(undefined)
+      } catch (error) {
+        log('whatsapp.status.poll_failed', diagnostic(error))
+        if ([401, 403].includes(error?.status || error?.output?.statusCode)) sock.end(undefined)
       }
     }, 20000)
     sock.ev.on('connection.update', async (u) => {
       try {
-        if (u.qr && !state.creds.registered)
+        if (u.qr && config.pair && !sessionPresent)
           await status('Scan QR', await qr.toDataURL(u.qr, { width: 320 }))
         else if (u.qr) {
-          log('whatsapp.session.unexpected_qr')
+          log('whatsapp.session.qr_ignored', {
+            registered: !!state.creds.registered,
+            hasIdentity: !!state.creds.me?.id,
+            pairingRequested: !!config.pair,
+          })
           sock.end(undefined)
         }
         if (u.connection === 'open') {
@@ -221,32 +271,48 @@ async function connect(config) {
             sock.end(undefined)
             return
           }
+          await credentialWrites
+          if (credentialSaveFailed) {
+            sock.end(undefined)
+            return
+          }
           ready = true
           readyAt = Date.now()
           await status('Connected')
-          log('whatsapp.connection.open', { restored: state.creds.registered })
+          log('whatsapp.connection.open', { restored: sessionPresent })
         }
         if (u.connection === 'close') {
           ready = false
           clearInterval(timer)
           await credentialWrites
-          if (u.lastDisconnect?.error?.output?.statusCode === DisconnectReason.loggedOut) {
+          const disconnectCode = u.lastDisconnect?.error?.output?.statusCode
+          if (disconnectCode === DisconnectReason.loggedOut) {
             revokedSession = true
             await rename(dir, dir + '-revoked-' + Date.now())
             await mkdir(dir, { recursive: true, mode: 0o700 })
             await writeFile(dir + '/.revoked', '1', { mode: 0o600 })
             await status('Logged out')
-            log('whatsapp.session.revoked', { archived: true })
+            log('whatsapp.session.revoked', {
+              ...diagnostic(u.lastDisconnect?.error),
+              disconnectCode,
+              archived: true,
+            })
           } else if (!wrongAccount) {
             await status('Disconnected')
             log('whatsapp.connection.closed', {
-              code: u.lastDisconnect?.error?.output?.statusCode,
+              ...diagnostic(u.lastDisconnect?.error),
+              disconnectCode,
+              reason: Object.entries(DisconnectReason).find(
+                ([, code]) => typeof code === 'number' && code === disconnectCode,
+              )?.[0],
+              registered: !!state.creds.registered,
+              hasIdentity: !!state.creds.me?.id,
             })
           }
           resolve(readyAt ? Date.now() - readyAt : 0)
         }
       } catch (error) {
-        log('whatsapp.connection.error', { code: error?.code })
+        log('whatsapp.connection.error', diagnostic(error))
         if (u.connection !== 'close') sock.end(undefined)
         else resolve(readyAt ? Date.now() - readyAt : 0)
       } finally {
@@ -279,7 +345,7 @@ while (!stopping) {
       if (duration !== null && duration > 60000) retries = 0
     }
   } catch (error) {
-    log('whatsapp.worker.unavailable', { code: error?.code })
+    log('whatsapp.worker.unavailable', diagnostic(error))
     reconnecting = !!c?.enabled
   }
   if (stopping) break

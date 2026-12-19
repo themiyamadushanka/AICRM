@@ -535,8 +535,20 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
     enabled: true,
     buttons: true,
   }
-  const { token } = await ok('whatsapp', { ...cfg, rotate: true })
+  const { token } = await ok('whatsapp', { ...cfg, rotate: true, pair: true })
   const { bridge } = await import('../server/whatsapp.js')
+  const qr = 'data:image/png;base64,AA=='
+  await bridge(key, token, { op: 'status', state: 'Scan QR', qr })
+  expect((await store(key, (s) => s.settings.wa, false)).qr).toBe(qr)
+  await store(key, (s) => {
+    s.settings.wa.state = 'Connected'
+    s.settings.wa.seen = Date.now()
+    s.settings.wa.qr = qr
+  })
+  await bridge(key, token, { op: 'status', state: 'Connected' })
+  const connected = await store(key, (s) => s.settings.wa, false)
+  expect(connected.state).toBe('Connected')
+  expect(connected.qr).toBeNull()
   await action('products', {
     name: 'WhatsApp menu test',
     variants: Array.from({ length: 4 }, (_, i) => ({

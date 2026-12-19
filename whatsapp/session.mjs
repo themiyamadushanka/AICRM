@@ -5,3 +5,7 @@ export function sessionDirectory(storeId, number, root = '/data') {
     throw new Error('Invalid WhatsApp session identity')
   return join(root, storeId, number.slice(1))
 }
+
+export function hasSessionCredentials(creds) {
+  return creds?.registered === true || typeof creds?.me?.id === 'string'
+}

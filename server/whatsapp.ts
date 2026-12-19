@@ -53,7 +53,10 @@ export async function bridge(key: string, token: string, b: any) {
   }
   const w = await read()
   if (b.op === 'status') {
-    if (b.state && (w.state !== b.state || b.qr || Date.now() - (w.seen || 0) > 60000)) {
+    if (
+      b.state &&
+      (b.state === 'Connected' || w.state !== b.state || b.qr || Date.now() - (w.seen || 0) > 60000)
+    ) {
       const state = z
         .enum([
           'Waiting',
