@@ -5,6 +5,7 @@ import make, {
   jidNormalizedUser,
 } from 'baileys'
 import pino from 'pino'
+import { azureConfigured, azureAuth } from './azure-auth.mjs'
 import qr from 'qrcode'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { randomInt } from 'node:crypto'
@@ -193,24 +194,28 @@ async function handle(sock, m) {
 }
 async function connect(config) {
   const dir = sessionDirectory(STORE_ID, config.number)
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  const [dataStat, rootStat] = await Promise.all([stat('/data'), stat('/')])
-  log('whatsapp.session.storage', {
-    persistentRoot: '/data',
-    rootOnSeparateDevice: dataStat.dev !== rootStat.dev,
-  })
-  const files = await readdir(dir)
-  const revoked = files.includes('.revoked')
-  log('whatsapp.session.restore', { revoked, authFiles: files.length })
-  if (revoked && !config.pair) {
-    await status('Logged out')
-    return null
+  const cloud = azureConfigured() ? await azureAuth(STORE_ID, config.number, dir) : null
+  let auth
+  if (cloud) {
+    log('whatsapp.session.storage', { provider: 'azure' })
+    if (cloud.revoked && !config.pair) {
+      await status('Logged out')
+      return null
+    }
+    if (cloud.revoked) await cloud.resetRevoked()
+    auth = cloud
+  } else {
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    const files = await readdir(dir)
+    const revoked = files.includes('.revoked')
+    if (revoked && !config.pair) {
+      await status('Logged out')
+      return null
+    }
+    if (revoked) await unlink(dir + '/.revoked')
+    auth = await useMultiFileAuthState(dir)
   }
-  if (revoked) {
-    await unlink(dir + '/.revoked')
-    log('whatsapp.session.repair_requested')
-  }
-  const { state, saveCreds } = await useMultiFileAuthState(dir)
+  const { state, saveCreds } = auth
   const sessionPresent = hasSessionCredentials(state.creds)
   log('whatsapp.session.credentials', {
     registered: !!state.creds.registered,
@@ -325,9 +330,12 @@ async function connect(config) {
           log('whatsapp.connection.disconnect', { disconnectCode, restartRequired: disconnectCode === DisconnectReason.restartRequired })
           if (disconnectCode === DisconnectReason.loggedOut) {
             revokedSession = true
-            await rename(dir, dir + '-revoked-' + Date.now())
-            await mkdir(dir, { recursive: true, mode: 0o700 })
-            await writeFile(dir + '/.revoked', '1', { mode: 0o600 })
+            if (cloud) await cloud.revoke()
+            else {
+              await rename(dir, dir + '-revoked-' + Date.now())
+              await mkdir(dir, { recursive: true, mode: 0o700 })
+              await writeFile(dir + '/.revoked', '1', { mode: 0o600 })
+            }
             await status('Logged out')
             log('whatsapp.session.revoked', {
               ...diagnostic(u.lastDisconnect?.error),
