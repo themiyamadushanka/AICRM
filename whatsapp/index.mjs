@@ -8,12 +8,16 @@ import pino from 'pino'
 import qr from 'qrcode'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { randomInt } from 'node:crypto'
-import { mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { hasSessionCredentials, sessionDirectory } from './session.mjs'
 const { STORE_ID, WORKER_KEY } = process.env
-if (!STORE_ID || !WORKER_KEY) throw Error('Configure STORE_ID and WORKER_KEY')
 const log = (event, details = {}) =>
   console.info(JSON.stringify({ event, ...details, at: new Date().toISOString() }))
+log('whatsapp.worker.config', {
+  storeIdConfigured: !!STORE_ID,
+  workerKeyConfigured: !!WORKER_KEY,
+})
+if (!STORE_ID || !WORKER_KEY) throw Error('Configure STORE_ID and WORKER_KEY')
 const diagnostic = (error) => ({
   name: error?.name,
   code: error?.code || error?.cause?.code,
@@ -105,7 +109,7 @@ async function handle(sock, m) {
           },
         })
         continue
-      } catch {
+      } catch (error) {
         log('whatsapp.delivery.interactive_failed', {
           type: 'reply-buttons',
           ...diagnostic(error),
@@ -174,6 +178,11 @@ async function handle(sock, m) {
 async function connect(config) {
   const dir = sessionDirectory(STORE_ID, config.number)
   await mkdir(dir, { recursive: true, mode: 0o700 })
+  const [dataStat, rootStat] = await Promise.all([stat('/data'), stat('/')])
+  log('whatsapp.session.storage', {
+    persistentRoot: '/data',
+    rootOnSeparateDevice: dataStat.dev !== rootStat.dev,
+  })
   const files = await readdir(dir)
   const revoked = files.includes('.revoked')
   log('whatsapp.session.restore', { revoked, authFiles: files.length })
@@ -209,6 +218,7 @@ async function connect(config) {
     wrongAccount = false,
     credentialSaveFailed = false,
     readyAt = 0,
+    lastQr,
     queue = Promise.resolve(),
     credentialWrites = Promise.resolve()
   const persistCredentials = async () => {
@@ -243,7 +253,14 @@ async function connect(config) {
   const connectedDuration = await new Promise((resolve) => {
     const timer = setInterval(async () => {
       try {
-        const c = await status(ready ? 'Connected' : undefined)
+        const heartbeatState = ready
+          ? 'Connected'
+          : lastQr && config.pair
+            ? 'Scan QR'
+            : sessionPresent
+              ? 'Restoring session'
+              : 'Waiting'
+        const c = await status(heartbeatState, heartbeatState === 'Scan QR' ? lastQr : undefined)
         if (!c.enabled || c.number !== config.number || (!ready && !c.pair && !sessionPresent))
           sock.end(undefined)
       } catch (error) {
@@ -253,8 +270,10 @@ async function connect(config) {
     }, 20000)
     sock.ev.on('connection.update', async (u) => {
       try {
-        if (u.qr && config.pair && !sessionPresent)
-          await status('Scan QR', await qr.toDataURL(u.qr, { width: 320 }))
+        if (u.qr && config.pair && !sessionPresent) {
+          lastQr = await qr.toDataURL(u.qr, { width: 320 })
+          await status('Scan QR', lastQr)
+        }
         else if (u.qr) {
           log('whatsapp.session.qr_ignored', {
             registered: !!state.creds.registered,
