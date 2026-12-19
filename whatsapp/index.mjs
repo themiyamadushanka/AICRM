@@ -194,7 +194,24 @@ async function handle(sock, m) {
 }
 async function connect(config) {
   const dir = sessionDirectory(STORE_ID, config.number)
-  const cloud = azureConfigured() ? await azureAuth(STORE_ID, config.number, dir) : null
+  let cloud = null
+  if (azureConfigured()) {
+    log('whatsapp.azure.startup')
+    await status('Restoring session')
+    let pending
+    const heartbeat = setInterval(() => {
+      if (!pending) pending = status('Restoring session')
+        .catch(error => log('whatsapp.azure.heartbeat_failed', diagnostic(error)))
+        .finally(() => { pending = undefined })
+    }, 10000)
+    try {
+      cloud = await azureAuth(STORE_ID, config.number, dir, process.env, log)
+    } finally {
+      clearInterval(heartbeat)
+      await pending
+    }
+    log('whatsapp.azure.ready')
+  }
   let auth
   if (cloud) {
     log('whatsapp.session.storage', { provider: 'azure' })
