@@ -44,11 +44,25 @@ export const permitted = (w: any, n: string) =>
 export async function bridge(key: string, token: string, b: any) {
   const read = async () => {
     const [row] = await query(
-      "select settings->'wa' as wa from stores where id=$1 and status='Active'",
+      "select status, settings->'wa' as wa from stores where id=$1",
       [key],
     )
     const w = row?.wa
-    check(token && w?.digest === hash(token), 'Unauthorized', 401)
+    const reason = !row
+      ? 'store_not_found'
+      : row.status !== 'Active'
+        ? 'store_not_active'
+        : !w?.digest
+          ? 'whatsapp_config_missing'
+          : !token
+            ? 'worker_key_missing'
+            : w.digest !== hash(token)
+              ? 'worker_key_mismatch'
+              : undefined
+    if (reason) {
+      console.warn(JSON.stringify({ event: 'whatsapp.auth.rejected', reason }))
+      check(false, 'Unauthorized', 401)
+    }
     return w
   }
   const w = await read()

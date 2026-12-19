@@ -145,7 +145,7 @@ app.post('/api/whatsapp', async (c) => {
       ...old,
       ...next,
       digest: token ? hash(token) : old.digest,
-      pairUntil: b.pair ? Date.now() + 120000 : 0,
+      pairUntil: b.pair ? Date.now() + 10 * 60 * 1000 : 0,
       qr: null,
     }
   })

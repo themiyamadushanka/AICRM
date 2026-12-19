@@ -537,6 +537,9 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   }
   const { token } = await ok('whatsapp', { ...cfg, rotate: true, pair: true })
   const { bridge } = await import('../server/whatsapp.js')
+  const pairUntil = (await store(key, (s) => s.settings.wa, false)).pairUntil
+  expect(pairUntil - Date.now()).toBeGreaterThan(9 * 60 * 1000)
+  expect(pairUntil - Date.now()).toBeLessThanOrEqual(10 * 60 * 1000)
   const qr = 'data:image/png;base64,AA=='
   await bridge(key, token, { op: 'status', state: 'Scan QR', qr })
   expect((await store(key, (s) => s.settings.wa, false)).qr).toBe(qr)
@@ -559,7 +562,16 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
     })),
   })
   const input = { bot, from, text: 'menu', id: 'first' }
+  const authWarnings = vi.spyOn(console, 'warn').mockImplementation(() => {})
   await expect(bridge(key, 'wrong', input)).rejects.toThrow()
+  await expect(
+    bridge('00000000-0000-4000-8000-000000000000', 'wrong', { op: 'status' }),
+  ).rejects.toThrow()
+  expect(authWarnings.mock.calls.map(([message]) => JSON.parse(message))).toEqual([
+    { event: 'whatsapp.auth.rejected', reason: 'worker_key_mismatch' },
+    { event: 'whatsapp.auth.rejected', reason: 'store_not_found' },
+  ])
+  authWarnings.mockRestore()
   await expect(bridge(key, token, { ...input, from: '+12025550102' })).rejects.toThrow()
   const [menu] = (await bridge(key, token, input)).replies!
   expect(menu.buttons.length).toBeGreaterThan(1)
