@@ -1,3 +1,4 @@
+import { trace, timed, metrics, mark, elapsed } from '../../perf.js'
 import { store, query, id, check, now, add, get, env, local } from '../../db.js'
 import { seal, open, hash, supa } from '../../auth/index.js'
 import { converse, type Reply } from '../../ai/graph/index.js'
@@ -17,15 +18,17 @@ export async function bytes(key: string, file: string) {
   return Buffer.from(await data.arrayBuffer())
 }
 async function api(token: string, method: string, data: any = {}) {
-  const form = data instanceof FormData
-  const response = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
-    method: 'POST',
-    headers: form ? {} : { 'content-type': 'application/json' },
-    body: form ? data : JSON.stringify(data),
-    signal: AbortSignal.timeout(5500),
-  }).catch(() => null)
-  check(response?.ok, 'Telegram rejected ' + method, 502)
-  return ((await response.json()) as any).result
+  return timed(method === 'sendChatAction' ? 'typing' : 'telegram', async () => {
+    const form = data instanceof FormData
+    const response = await fetch('https://api.telegram.org/bot' + token + '/' + method, {
+      method: 'POST',
+      headers: form ? {} : { 'content-type': 'application/json' },
+      body: form ? data : JSON.stringify(data),
+      signal: AbortSignal.timeout(5500),
+    }).catch(() => null)
+    check(response?.ok, 'Telegram rejected ' + method, 502)
+    return ((await response.json()) as any).result
+  })
 }
 export async function connection(key: string, op: string, value: string) {
   const old = await store(key, (s) => s.channel_connections[0], false)
@@ -147,7 +150,8 @@ export class Telegram implements Channel {
     await api(token, 'sendMessage', { chat_id, text: r.text, reply_markup })
   }
 }
-export async function hook(linkId: string, secret: string, u: any) {
+export const hook = (...args: Parameters<typeof receive>) => trace(() => receive(...args))
+async function receive(linkId: string, secret: string, u: any) {
   const [row] = await query('select store_id,data from channel_connections where id=$1', [linkId])
   check(row && hash(secret) === row.data.secret, 'Access denied', 403)
   const key = row.store_id,
@@ -210,6 +214,7 @@ export async function hook(linkId: string, secret: string, u: any) {
       job.revision || (await store(key, (s) => get(s.background_jobs, event).revision, false))
     for (let index = job.sent || 0; index < replies.length; index++) {
       await new Telegram(key, link).send(chat, replies[index], thread, false, revision)
+      mark('delivered', elapsed())
       await store(key, (s) => {
         get(s.background_jobs, event).sent = index + 1
       })
@@ -217,6 +222,7 @@ export async function hook(linkId: string, secret: string, u: any) {
     await store(key, (s) => {
       const j = get(s.background_jobs, event)
       j.stage = 'done'
+      j.perf = structuredClone(metrics())
       delete j.replies
       delete j.text
       delete j.ctx

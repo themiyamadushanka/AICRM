@@ -1,3 +1,4 @@
+import { timed } from '../../perf.js'
 import { Annotation, StateGraph, START, END } from '@langchain/langgraph'
 import { z } from 'zod'
 import { store, add, get, check, now, id, type Store } from '../../db.js'
@@ -475,68 +476,75 @@ const State = Annotation.Root({
 })
 const graph = new StateGraph(State)
   .addNode('model', async ({ ctx }) => ({
-    ai: await assist(ctx.key, ctx.thread, ctx.text).catch((error) => {
+    ai: await timed('nodeModel', () => assist(ctx.key, ctx.thread, ctx.text)).catch((error) => {
       console.warn('Assistant fallback', error?.code || 'unavailable')
       return { unavailable: true }
     }),
   }))
   .addNode('respond', async ({ ctx, ai }) => ({
-    result: await store(ctx.key, (s) => {
-      const t = get(s.conversations, ctx.thread)
-      if (
-        t.paused ||
-        t.revision !== ctx.revision ||
-        (s.ai_settings[0]?.enabled === false && t.channel !== 'play')
-      )
-        return []
-      let result: Reply[]
-      const before = structuredClone({
-        cart_items: s.cart_items,
-        carts: s.carts,
-        checkout_sessions: s.checkout_sessions,
-        orders: s.orders,
-        order_items: s.order_items,
-        payments: s.payments,
-        product_variants: s.product_variants,
-        inventory_transactions: s.inventory_transactions,
-      })
-      try {
-        result = answer(s, t, ctx.text, ctx.action, ai)
-      } catch (error: any) {
-        if (![400, 404].includes(error.status) && !(error instanceof z.ZodError)) throw error
-        Object.assign(s, before)
-        result = [
-          {
-            text:
-              error.status === 400
-                ? error.message
-                : 'That selection is no longer available. Please choose again.',
-            buttons: [btn('View cart'), btn('Browse categories')],
-            images: [],
-          },
-        ]
-      }
-      for (const r of result)
-        add(s.messages, { thread: t.id, role: 'assistant', private: ctx.active, ...r })
-      t.last = now()
-      t.intent =
-        ai?.intent ||
-        norm(ctx.action || ctx.text)
-          .split(' ')[0]
-          .slice(0, 32)
-      t.summary = result.map((r) => r.text.slice(0, 100)).join(' ')
-      if (ctx.event) {
-        const job = get(s.background_jobs, ctx.event)
-        job.revision = ctx.revision
-        job.replies = result
-        job.stage = 'sending'
-      }
-      return result
-    }),
+    result: await timed('nodeRespond', () =>
+      store(ctx.key, (s) => {
+        const t = get(s.conversations, ctx.thread)
+        if (
+          t.paused ||
+          t.revision !== ctx.revision ||
+          (s.ai_settings[0]?.enabled === false && t.channel !== 'play')
+        )
+          return []
+        let result: Reply[]
+        const before = structuredClone({
+          cart_items: s.cart_items,
+          carts: s.carts,
+          checkout_sessions: s.checkout_sessions,
+          orders: s.orders,
+          order_items: s.order_items,
+          payments: s.payments,
+          product_variants: s.product_variants,
+          inventory_transactions: s.inventory_transactions,
+        })
+        try {
+          result = answer(s, t, ctx.text, ctx.action, ai)
+        } catch (error: any) {
+          if (![400, 404].includes(error.status) && !(error instanceof z.ZodError)) throw error
+          Object.assign(s, before)
+          result = [
+            {
+              text:
+                error.status === 400
+                  ? error.message
+                  : 'That selection is no longer available. Please choose again.',
+              buttons: [btn('View cart'), btn('Browse categories')],
+              images: [],
+            },
+          ]
+        }
+        for (const r of result)
+          add(s.messages, { thread: t.id, role: 'assistant', private: ctx.active, ...r })
+        t.last = now()
+        t.intent =
+          ai?.intent ||
+          norm(ctx.action || ctx.text)
+            .split(' ')[0]
+            .slice(0, 32)
+        t.summary = result.map((r) => r.text.slice(0, 100)).join(' ')
+        if (ctx.event) {
+          const job = get(s.background_jobs, ctx.event)
+          job.revision = ctx.revision
+          job.replies = result
+          job.stage = 'sending'
+        }
+        return result
+      }),
+    ),
   }))
   .addConditionalEdges(
     START,
-    ({ ctx }) => (route(ctx.text, ctx.action, ctx.active) === 'direct' ? 'respond' : 'model'),
+    ({ ctx }) =>
+      timed('route', async () =>
+        route(ctx.text, ctx.action, ctx.active) === 'direct'
+          ? ('respond' as const)
+          : ('model' as const),
+      ),
     ['model', 'respond'],
   )
   .addEdge('model', 'respond')

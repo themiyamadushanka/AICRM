@@ -1,4 +1,5 @@
 import 'dotenv/config'
+import { timed } from './perf.js'
 import postgres from 'postgres'
 import { readFileSync } from 'node:fs'
 import { tables } from './tables.js'
@@ -57,7 +58,9 @@ async function connect() {
 }
 let pool: ReturnType<typeof connect>
 export async function transaction<T = any>(fn: (q: Query) => Promise<T>): Promise<T> {
-  return (await (pool ??= connect()))(fn) as Promise<T>
+  return timed('db', async () =>
+    (await (pool ??= connect()))((q: Query) => fn((s, p) => timed('sql', () => q(s, p)))),
+  ) as Promise<T>
 }
 export const query: Query = (s, p) => transaction((q) => q(s, p))
 // Serialize modifications for a small store. Only write rows changed by the operation.

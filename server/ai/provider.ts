@@ -1,4 +1,5 @@
 import { available, label } from './tools/index.js'
+import { timed, mark } from '../perf.js'
 import OpenAI from 'openai'
 import { z } from 'zod'
 import { store, query, env, add, now } from '../db.js'
@@ -21,17 +22,21 @@ const response = z.object({
   source: z.number().int(),
 })
 export async function assist(key: string, thread: string, text: string) {
-  const vector = await embed(text)
+  const vector = await timed('embedding', () => embed(text))
   const degraded = (error: any) => {
     console.warn('Search fallback', error?.code || 'unavailable')
     return []
   }
-  const passages = (await retrieve(key, text, vector).catch(degraded)).map((r) => r.passage)
-  const matches = await query(
-    `with ranked as (select p.id,ts_rank(to_tsvector('simple',p.data->>'search'),plainto_tsquery('simple',$2)) as lexical,
+  const passages = (await timed('rag', () => retrieve(key, text, vector)).catch(degraded)).map(
+    (r) => r.passage,
+  )
+  const matches = await timed('productSearch', () =>
+    query(
+      `with ranked as (select p.id,ts_rank(to_tsvector('simple',p.data->>'search'),plainto_tsquery('simple',$2)) as lexical,
  coalesce(1-(e.embedding <=> $3::vector),0) as semantic from products p left join embeddings e on e.store_id=p.store_id and e.data->>'product'=p.id where p.store_id=$1)
  select id from ranked where lexical>0 or semantic>0.42 order by lexical*4+semantic desc limit 3`,
-    [key, text, vector ? JSON.stringify(vector) : null],
+      [key, text, vector ? JSON.stringify(vector) : null],
+    ),
   ).catch(degraded)
   const fallback = { passages, related: matches.map((x) => x.id) }
   if (!env.AZURE_OPENAI_API_KEY || !env.AZURE_OPENAI_BASE_URL || !env.AZURE_OPENAI_DEPLOYMENT)
@@ -101,21 +106,25 @@ For greetings, thanks and vague requests use chat. Respond directly, ask one hel
       maxRetries: 0,
       timeout: Math.min(20000, Number(env.AI_TIMEOUT_MS) || 15000),
     })
-    result = await client.responses.create({
-      model,
-      instructions,
-      input: request.input,
-      store: false,
-      text: { format: { type: 'json_object' } },
-      max_output_tokens: max,
-      ...(env.AI_REASONING_EFFORT === 'off'
-        ? {}
-        : { reasoning: { effort: (env.AI_REASONING_EFFORT || 'low') as 'low' } }),
-    })
+    result = await timed('azure', () =>
+      client.responses.create({
+        model,
+        instructions,
+        input: request.input,
+        store: false,
+        text: { format: { type: 'json_object' } },
+        max_output_tokens: max,
+        ...(env.AI_REASONING_EFFORT === 'off'
+          ? {}
+          : { reasoning: { effort: (env.AI_REASONING_EFFORT || 'low') as 'low' } }),
+      }),
+    )
   } catch (error: any) {
     result = { failure: error.status || 'Connection error' }
   }
   const u = result?.usage
+  mark('reasoning', u?.output_tokens_details?.reasoning_tokens || 0)
+  mark('inputTokens', u?.input_tokens || 0)
   await store(key, (s) => {
     const row = s.token_usage.find((r) => r.id === request.id),
       used = u?.total_tokens || 0,
