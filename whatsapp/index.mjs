@@ -116,61 +116,8 @@ async function handle(sock, m) {
       }
     }
     if (captioned && !r.buttons.length) continue
-    let textMenu = !live.buttons
-    if (live.buttons && r.buttons.length && r.buttons.length <= 3) {
-      try {
-        await sock.sendMessage(jid, {
-          replyButtons: {
-            body: captioned ? 'Choose an action' : r.text,
-            buttons: r.buttons.map((b) => ({ id: b.id, text: b.text.slice(0, 20) })),
-          },
-        })
-        continue
-      } catch (error) {
-        log('whatsapp.delivery.interactive_failed', {
-          type: 'reply-buttons',
-          ...diagnostic(error),
-        })
-        textMenu = true
-      }
-    }
-    if (live.buttons && r.buttons.length > 3) {
-      const pages = Array.from({ length: Math.ceil(r.buttons.length / 10) }, (_, page) =>
-        r.buttons.slice(page * 10, page * 10 + 10),
-      )
-      try {
-        for (let page = 0; page < pages.length; page++) {
-          await sock.sendMessage(jid, {
-            text:
-              r.view === 'page'
-                ? (r.text.split('\n')[0] || 'Products') +
-                  (pages.length > 1 ? ` · Options ${page + 1} of ${pages.length}` : '')
-                : pages.length > 1
-                  ? `${r.text}\nOptions ${page + 1} of ${pages.length}`
-                  : r.text,
-            title: 'Choose an option',
-            buttonText: 'View options',
-            sections: [
-              {
-                title: 'Options',
-                rows: pages[page].map((b) => {
-                  const label = b.text.replace(/^\s*\d+[.)-]\s*/, '').trim(),
-                    compact = label.length > 18 ? label.slice(0, 10) + '…' + label.slice(-7) : label
-                  return { rowId: b.id, title: `${b.index}. ${compact}`.slice(0, 24) }
-                }),
-              },
-            ],
-          })
-        }
-        continue
-      } catch (error) {
-        log('whatsapp.delivery.interactive_failed', {
-          type: 'list',
-          ...diagnostic(error),
-        })
-        textMenu = true
-      }
-    }
+    // Numbered text works even on clients that silently discard unofficial interactive lists.
+    const textMenu = true
     const body =
       r.view === 'page'
         ? [
