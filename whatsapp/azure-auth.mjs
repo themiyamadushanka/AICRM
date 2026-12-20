@@ -9,7 +9,7 @@ export function azureConfigured(env = process.env) {
   return count === names.length
 }
 
-export async function azureAuth(storeId, number, localDir, env = process.env, log = () => {}) {
+export async function azureAuth(storeId, number, localDir, env = process.env, log = () => {}, resetId) {
   if (!azureConfigured(env)) throw new Error('Azure session storage not configured')
   if (!/^[a-z0-9]{3,24}$/.test(env.AZURE_STORAGE_ACCOUNT) || !/^[a-z0-9-]{3,63}$/.test(env.AZURE_STORAGE_CONTAINER)) throw new Error('Invalid Azure storage identity')
   if (!/^[a-fA-F0-9]{64}$/.test(env.WA_STORAGE_ENCRYPTION_KEY)) throw new Error('WA_STORAGE_ENCRYPTION_KEY must be 64 hex characters')
@@ -46,6 +46,13 @@ export async function azureAuth(storeId, number, localDir, env = process.env, lo
   const put = (name, value) => request('PUT', name, seal(name, value))
   const del = name => request('DELETE', name)
   log('whatsapp.azure.read_metadata')
+  if(resetId && await get('.reset')!==resetId){
+    await put('.initialized',true)
+    await del('creds.json')
+    await put('.generation',randomBytes(12).toString('hex')+'-')
+    await del('.revoked')
+    await put('.reset',resetId)
+  }
   let revoked = await get('.revoked')
   let creds = await get('creds.json')
   const migrated = await get('.initialized')
@@ -104,6 +111,6 @@ export async function azureAuth(storeId, number, localDir, env = process.env, lo
       state.creds = initAuthCreds()
       await del('.revoked')
     },
-    async revoke() { await put('.revoked', true) }
+    async revoke() { await put('.revoked', true); await del('creds.json') }
   }
 }

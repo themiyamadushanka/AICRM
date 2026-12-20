@@ -3,14 +3,15 @@ import make, {
   getInteractiveResponse,
   DisconnectReason,
   jidNormalizedUser,
+  normalizeMessageContent,
 } from 'baileys'
 import pino from 'pino'
 import { azureConfigured, azureAuth } from './azure-auth.mjs'
 import qr from 'qrcode'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { randomInt } from 'node:crypto'
-import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { hasSessionCredentials, sessionDirectory } from './session.mjs'
+import { mkdir, readdir, rm, unlink, writeFile } from 'node:fs/promises'
+import { resetLocal, hasSessionCredentials, sessionDirectory } from './session.mjs'
 const { STORE_ID, WORKER_KEY } = process.env
 const log = (event, details = {}) =>
   console.info('[wa] ' + JSON.stringify({ event, ...details, at: new Date().toISOString() }))
@@ -29,13 +30,14 @@ const diagnostic = (error) => ({
     .replace(/(?:WORKER_KEY|STORE_ID)=\S+/g, '[redacted]')
     .slice(0, 240),
 })
-const api = async (data) => {
+let resetId
+const api = async (data, generation = resetId) => {
   const started = Date.now()
   try {
     const res = await fetch('https://aicrm-woad.vercel.app/api/hook/wa/' + STORE_ID, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-worker-key': WORKER_KEY },
-      body: JSON.stringify(data),
+      body: JSON.stringify({ ...data, resetId: generation }),
       signal: AbortSignal.timeout(35000),
     })
     if (!res.ok) {
@@ -56,7 +58,7 @@ const api = async (data) => {
 }
 const status = (state, qr) => api({ op: 'status', state, qr })
 const phone = (jid) => (/^\d+@s\.whatsapp\.net$/.test(jid || '') ? '+' + jid.split('@')[0] : null)
-async function handle(sock, m) {
+async function handle(sock, m, generation) {
   const jid = m.key.remoteJid
   if (
     !jid ||
@@ -80,10 +82,13 @@ async function handle(sock, m) {
   }
   const bot = phone(jidNormalizedUser(sock.user?.id))
   const cfg = await status()
-  if (!cfg.allowed.includes(from) || cfg.number !== bot) {
-    log('whatsapp.message.skipped', { reason: cfg.number !== bot ? 'bot_number_mismatch' : 'sender_not_allowed' })
+  if (generation !== cfg.resetId || !cfg.allowed.includes(from) || cfg.number !== bot) {
+    log('whatsapp.message.skipped', {
+      reason: cfg.number !== bot ? 'bot_number_mismatch' : 'sender_not_allowed',
+    })
     return
   }
+  m = { ...m, message: normalizeMessageContent(m.message) || {} }
   const choice = getInteractiveResponse(m)?.id
   const text = m.message.conversation || m.message.extendedTextMessage?.text
   if (!choice && !text) {
@@ -92,7 +97,7 @@ async function handle(sock, m) {
   }
   log('whatsapp.message.received', { interactive: !!choice, hasText: !!text })
   const processingStarted = Date.now()
-  const { replies } = await api({ bot, from, id: m.key.id, text, choice })
+  const { replies } = await api({ bot, from, id: m.key.id, text, choice }, generation)
   log('whatsapp.message.processed', {
     replies: replies.length,
     durationMs: Date.now() - processingStarted,
@@ -101,7 +106,7 @@ async function handle(sock, m) {
   await sleep(randomInt(cfg.min * 1000, cfg.max * 1000 + 1))
   for (const r of replies) {
     const live = await status()
-    if (!live.allowed.includes(from) || bot !== live.number) return
+    if (generation !== live.resetId || !live.allowed.includes(from) || bot !== live.number) return
     let captioned = false
     for (const [index, data] of r.images.entries()) {
       try {
@@ -141,24 +146,30 @@ async function handle(sock, m) {
 }
 async function connect(config) {
   const dir = sessionDirectory(STORE_ID, config.number)
+  if (!azureConfigured() || process.env.RAILWAY_VOLUME_MOUNT_PATH)
+    await resetLocal(dir, config.resetId)
   let cloud = null
   if (azureConfigured()) {
     log('whatsapp.azure.startup')
     await status('Restoring session')
     let pending
     const heartbeat = setInterval(() => {
-      if (!pending) pending = status('Restoring session')
-        .catch(error => log('whatsapp.azure.heartbeat_failed', diagnostic(error)))
-        .finally(() => { pending = undefined })
+      if (!pending)
+        pending = status('Restoring session')
+          .catch((error) => log('whatsapp.azure.heartbeat_failed', diagnostic(error)))
+          .finally(() => {
+            pending = undefined
+          })
     }, 10000)
     try {
-      cloud = await azureAuth(STORE_ID, config.number, dir, process.env, log)
+      cloud = await azureAuth(STORE_ID, config.number, dir, process.env, log, config.resetId)
     } finally {
       clearInterval(heartbeat)
       await pending
     }
     log('whatsapp.azure.ready')
   }
+  if (config.revoked) return null
   let auth
   if (cloud) {
     log('whatsapp.session.storage', { provider: 'azure' })
@@ -231,7 +242,7 @@ async function connect(config) {
     if (!ready || type !== 'notify') return
     for (const m of messages)
       queue = queue
-        .then(() => handle(sock, m))
+        .then(() => handle(sock, m, config.resetId))
         .catch((error) => {
           log('whatsapp.message.failed', diagnostic(error))
         })
@@ -247,6 +258,11 @@ async function connect(config) {
               ? 'Restoring session'
               : 'Waiting'
         const c = await status(heartbeatState, heartbeatState === 'Scan QR' ? lastQr : undefined)
+        if (c.resetId !== config.resetId) {
+          if (ready) await sock.logout().catch(() => {})
+          sock.end(undefined)
+          return
+        }
         if (!c.enabled || c.number !== config.number || (!ready && !c.pair && !sessionPresent))
           sock.end(undefined)
       } catch (error) {
@@ -259,8 +275,7 @@ async function connect(config) {
         if (u.qr && config.pair && !sessionPresent) {
           lastQr = await qr.toDataURL(u.qr, { width: 320 })
           await status('Scan QR', lastQr)
-        }
-        else if (u.qr) {
+        } else if (u.qr) {
           log('whatsapp.session.qr_ignored', {
             registered: !!state.creds.registered,
             hasIdentity: !!state.creds.me?.id,
@@ -291,12 +306,15 @@ async function connect(config) {
           clearInterval(timer)
           await credentialWrites
           const disconnectCode = u.lastDisconnect?.error?.output?.statusCode
-          log('whatsapp.connection.disconnect', { disconnectCode, restartRequired: disconnectCode === DisconnectReason.restartRequired })
+          log('whatsapp.connection.disconnect', {
+            disconnectCode,
+            restartRequired: disconnectCode === DisconnectReason.restartRequired,
+          })
           if (disconnectCode === DisconnectReason.loggedOut) {
             revokedSession = true
             if (cloud) await cloud.revoke()
             else {
-              await rename(dir, dir + '-revoked-' + Date.now())
+              await rm(dir, { recursive: true, force: true })
               await mkdir(dir, { recursive: true, mode: 0o700 })
               await writeFile(dir + '/.revoked', '1', { mode: 0o600 })
             }
@@ -304,7 +322,7 @@ async function connect(config) {
             log('whatsapp.session.revoked', {
               ...diagnostic(u.lastDisconnect?.error),
               disconnectCode,
-              archived: true,
+              archived: false,
             })
           } else if (!wrongAccount) {
             await status('Disconnected')
@@ -342,14 +360,17 @@ for (const signal of ['SIGTERM', 'SIGINT'])
     active?.end(undefined)
     shutdown.abort()
   })
-let retries = 0
+let retries = 0,
+  cleared
 while (!stopping) {
   let c,
     reconnecting = false
   try {
     c = await status()
-    if (c.enabled) {
+    resetId = c.resetId
+    if (c.revoked ? cleared !== resetId : c.enabled) {
       const duration = await connect(c)
+      if (c.revoked) cleared = resetId
       reconnecting = duration !== null
       if (duration !== null && duration > 60000) retries = 0
     }

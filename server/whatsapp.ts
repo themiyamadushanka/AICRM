@@ -40,13 +40,10 @@ export const config = z
   })
   .refine((x) => x.max >= x.min && !x.allowed.includes(x.number))
 export const permitted = (w: any, n: string) =>
-  w.enabled && n !== w.number && w.allowed.includes(n) && !w.blocked.includes(n)
+  w.enabled && !w.revoked && n !== w.number && w.allowed.includes(n) && !w.blocked.includes(n)
 export async function bridge(key: string, token: string, b: any) {
   const read = async () => {
-    const [row] = await query(
-      "select status, settings->'wa' as wa from stores where id=$1",
-      [key],
-    )
+    const [row] = await query("select status, settings->'wa' as wa from stores where id=$1", [key])
     const w = row?.wa
     const reason = !row
       ? 'store_not_found'
@@ -68,6 +65,8 @@ export async function bridge(key: string, token: string, b: any) {
   const w = await read()
   if (b.op === 'status') {
     if (
+      b.resetId === w.resetId &&
+      !w.revoked &&
       b.state &&
       (b.state === 'Connected' || w.state !== b.state || b.qr || Date.now() - (w.seen || 0) > 60000)
     ) {
@@ -88,6 +87,7 @@ export async function bridge(key: string, token: string, b: any) {
         (s) => {
           const live = s.settings.wa
           check(live?.digest === w.digest)
+          if (live.resetId !== b.resetId || live.revoked) return
           Object.assign(live, {
             state,
             seen: Date.now(),
@@ -107,6 +107,8 @@ export async function bridge(key: string, token: string, b: any) {
       )
     }
     return {
+      resetId: w.resetId,
+      revoked: w.revoked,
       number: w.number,
       enabled: w.enabled,
       pair: w.pairUntil > Date.now(),
@@ -117,7 +119,7 @@ export async function bridge(key: string, token: string, b: any) {
     }
   }
   const n = phone.parse(b.from)
-  check(b.bot === w.number && permitted(w, n), 'Restricted', 403)
+  check(b.resetId === w.resetId && b.bot === w.number && permitted(w, n), 'Restricted', 403)
   console.info(
     JSON.stringify({
       event: 'whatsapp.incoming',
@@ -130,7 +132,11 @@ export async function bridge(key: string, token: string, b: any) {
   const ctx = await store(
     key,
     (s) => {
-      check(s.settings.wa.digest === w.digest && permitted(s.settings.wa, n))
+      check(
+        b.resetId === s.settings.wa.resetId &&
+          s.settings.wa.digest === w.digest &&
+          permitted(s.settings.wa, n),
+      )
       if (s.background_jobs.length) return
       const customer = s.customers.find((c) => c.channel === channel && c.external === n)
       const thread = customer && s.conversations.find((t) => t.customer === customer.id)
@@ -180,7 +186,12 @@ export async function bridge(key: string, token: string, b: any) {
       delete job.ctx
       delete job.replies
       const t = get(s.conversations, ctx.thread)
-      if (t.revision !== ctx.revision || !permitted(s.settings.wa, n)) return []
+      if (
+        b.resetId !== s.settings.wa.resetId ||
+        t.revision !== ctx.revision ||
+        !permitted(s.settings.wa, n)
+      )
+        return []
       const items: any[] = []
       const result = replies.map((r) => ({
         ...r,

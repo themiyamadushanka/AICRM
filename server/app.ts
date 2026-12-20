@@ -138,6 +138,17 @@ app.post('/api/whatsapp', async (c) => {
   const token = b.rotate ? crypto.randomUUID() + crypto.randomUUID() : undefined
   await store(key, (s) => {
     const old = s.settings.wa || {}
+    if (b.revoke === true) {
+      check(old.digest, 'Set up the worker first')
+      Object.assign(old, {
+        resetId: crypto.randomUUID(),
+        revoked: true,
+        qr: null,
+        pairUntil: 0,
+        state: 'Logged out',
+      })
+      return
+    }
     const next = config.parse(b)
     if (old.number && old.number !== next.number)
       check(token, 'Rotate worker key to change the linked number')
@@ -145,8 +156,17 @@ app.post('/api/whatsapp', async (c) => {
       ...old,
       ...next,
       digest: token ? hash(token) : old.digest,
-      pairUntil: b.pair ? Date.now() + 10 * 60 * 1000 : 0,
-      qr: null,
+      ...(b.pair === true
+        ? {
+            resetId: crypto.randomUUID(),
+            revoked: false,
+            state: 'Waiting',
+            pairUntil: Date.now() + 600000,
+            qr: null,
+          }
+        : !next.enabled
+          ? { pairUntil: 0, qr: null }
+          : {}),
     }
   })
   return c.json({ key, token })
@@ -255,6 +275,7 @@ app.get('/api/store', async (c) =>
             wa: s.settings.wa
               ? {
                   ...s.settings.wa,
+                  configured: !!s.settings.wa.digest,
                   digest: undefined,
                   qr: s.settings.wa.pairUntil > Date.now() ? s.settings.wa.qr : null,
                 }

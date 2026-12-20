@@ -14,7 +14,8 @@ import {
   date,
   Badge,
 } from '../../lib/ui'
-import { Catalog, read } from './Catalog'
+import { importText } from './importText'
+import { Catalog } from './Catalog'
 import { Chart } from './Overview'
 function Chat({ s, play, act, pending }) {
   const threads = s.conversations
@@ -202,6 +203,58 @@ const aiFields = [
   ['enabled', 'AI enabled', 'checkbox'],
 ]
 const defaults = Object.fromEntries(aiFields.map(([k]) => [String(k), '']))
+function DocumentImport({ value, limit, apply, disabled, reading, setReading }) {
+  const [message, show] = useState('')
+  return (
+    <div className="stack">
+      <label>
+        Import searchable PDF, TXT or Markdown · 3 MB · up to 40 PDF pages
+        <input
+          type="file"
+          accept=".pdf,.txt,.md"
+          disabled={disabled || reading}
+          onChange={async (e) => {
+            const f = e.target.files?.[0]
+            e.target.value = ''
+            if (!f) return
+            show('')
+            setReading(true)
+            try {
+              const text = await importText(f)
+              if (text.length > limit)
+                throw Error(
+                  'This file has ' +
+                    text.length +
+                    ' characters. Limit ' +
+                    limit +
+                    '. ' +
+                    (limit === 1500
+                      ? 'Put longer reference material in Knowledge Base.'
+                      : 'Split the document into smaller parts.'),
+                )
+              if (
+                value?.trim() &&
+                !confirm(
+                  'Replace the current text with this file? You can review it before saving.',
+                )
+              )
+                return
+              apply(text, f.name)
+              show('Imported ' + f.name + '. Review the text before saving.')
+            } catch (error) {
+              show(error instanceof Error ? error.message : 'Could not read this file.')
+            } finally {
+              setReading(false)
+            }
+          }}
+        />
+      </label>
+      <small role="status">
+        {reading ? 'Reading file…' : message} {(value || '').length} / {limit} characters
+      </small>
+    </div>
+  )
+}
 export function Seller(props) {
   const { view, act, s, pending } = props
   const [d, set] = useState<any>(
@@ -217,10 +270,13 @@ export function Seller(props) {
           freeAbove: (s.settings.freeAbove || 0) / 100,
         },
   )
+  const [reading, setReading] = useState(false)
   const [row, R] = useState<any>(),
     [filter, F] = useState('')
   const money = (n) => fmt(n, s.settings.currency)
-  const close = () => R(null)
+  const close = () => {
+    if (!reading) R(null)
+  }
   const submit = async (body) => {
     if (await act(body)) close()
   }
@@ -390,6 +446,7 @@ export function Seller(props) {
           className="panel pad stack"
           onSubmit={(e) => {
             e.preventDefault()
+            if (reading) return
             act(
               ai
                 ? { ...d, op: 'ai' }
@@ -405,6 +462,14 @@ export function Seller(props) {
           {ai && (
             <div>
               <h2>Bot instructions</h2>
+              <DocumentImport
+                value={d.instructions}
+                limit={1500}
+                disabled={pending}
+                reading={reading}
+                setReading={setReading}
+                apply={(text) => set((old) => ({ ...old, instructions: text }))}
+              />
               <p>
                 Set the tone and shopping advice for this store. In Custom instructions, describe
                 what to ask before recommending an item. Add store policies in Knowledge Base.
@@ -428,7 +493,9 @@ export function Seller(props) {
             }
           />
           <div>
-            <Button disabled={pending}>Save changes</Button>
+            <Button disabled={pending || reading || (ai && d.instructions?.length > 1500)}>
+              Save changes
+            </Button>
           </div>
         </form>
       )}
@@ -474,21 +541,27 @@ export function Seller(props) {
                     ['text', 'Content', 'textarea'],
                   ]}
                 />
-                <label>
-                  Or upload a searchable PDF (3 MB)
-                  <input
-                    type="file"
-                    accept="application/pdf"
-                    onChange={async (e) => {
-                      const file = e.target.files?.[0]
-                      if (file && file.size <= 3000000)
-                        R({ ...row, pdf: await read(file), title: row.title || file.name })
-                      else alert('Use a PDF under 3 MB')
-                    }}
-                  />
-                </label>
+                <DocumentImport
+                  value={row.text}
+                  limit={32000}
+                  disabled={pending}
+                  reading={reading}
+                  setReading={setReading}
+                  apply={(text, title) =>
+                    R((old) => old && { ...old, text, title: old.title || title })
+                  }
+                />
                 <div className="row">
-                  <Button disabled={pending} onClick={() => submit({ ...row, op: 'document' })}>
+                  <Button
+                    disabled={
+                      pending ||
+                      reading ||
+                      !row.title?.trim() ||
+                      !row.text?.trim() ||
+                      row.text.length > 32000
+                    }
+                    onClick={() => submit({ ...row, op: 'document' })}
+                  >
                     {pending ? 'Indexing…' : 'Save and index'}
                   </Button>
                   {row.id && (
@@ -649,7 +722,19 @@ function WhatsApp({ current, pending }) {
   const [msg, show] = useState('')
   const [busy, wait] = useState(false)
   const numbers = (x: string) => [...new Set(x.split(/[\s,]+/).filter(Boolean))]
-  async function save(pair = false, rotate = false) {
+  async function save(pair = false, rotate = false, revoke = false) {
+    if (
+      pair &&
+      !confirm('Replace the saved session and request a new QR? You will need your bot phone.')
+    )
+      return
+    if (
+      revoke &&
+      !confirm(
+        'Stop replies and clear the saved session? Also remove this device in WhatsApp if it remains listed.',
+      )
+    )
+      return
     if (rotate && !confirm('Replace your worker key? Existing workers will stop until updated.'))
       return
     wait(true)
@@ -661,6 +746,7 @@ function WhatsApp({ current, pending }) {
         min: Number(d.min),
         max: Number(d.max),
         pair,
+        revoke,
         rotate,
       })
       show(
@@ -668,7 +754,9 @@ function WhatsApp({ current, pending }) {
           ? 'Private worker settings (shown once)\nSTORE_ID=' + r.key + '\nWORKER_KEY=' + r.token
           : pair
             ? 'Waiting for the worker. Open Linked devices on your bot phone.'
-            : 'Saved',
+            : revoke
+              ? 'Session blocked. Check Linked devices on the bot phone.'
+              : 'Saved',
       )
     } catch (e: any) {
       show(e.message)
@@ -682,13 +770,15 @@ function WhatsApp({ current, pending }) {
       <h2 className="inline">
         <Plug /> WhatsApp{' '}
         <Badge>
-          {!current?.enabled
-            ? 'Disabled'
-            : live
-              ? current.state
-              : current?.state
-                ? 'Worker offline'
-                : 'Waiting for worker'}
+          {current?.revoked
+            ? 'Revoked'
+            : !current?.enabled
+              ? 'Disabled'
+              : live
+                ? current.state
+                : current?.state
+                  ? 'Worker offline'
+                  : 'Waiting for worker'}
         </Badge>
       </h2>
       <p>
@@ -733,12 +823,25 @@ function WhatsApp({ current, pending }) {
           Save WhatsApp
         </Button>
         <Button disabled={busy || !d.enabled} onClick={() => save(true)}>
-          Link with QR
+          New QR &amp; link
         </Button>
+        {current?.configured && (
+          <Button
+            variant="danger"
+            disabled={busy || current.revoked}
+            onClick={() => save(false, false, true)}
+          >
+            Revoke session
+          </Button>
+        )}
       </div>
       {current?.qr && current.pairUntil > Date.now() && (
         <img alt="Scan privately from WhatsApp Linked devices" src={current.qr} width={280} />
       )}
+      <small>
+        Sessions save automatically. On the bot phone, open WhatsApp → Linked devices → Link a
+        device. Remove any old entry there if needed.
+      </small>
       <details>
         <summary>Worker setup</summary>
         <p>One persistent worker per store. Only replace the key when setting up a new worker.</p>

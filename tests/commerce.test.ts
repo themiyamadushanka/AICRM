@@ -262,7 +262,6 @@ it('recognizes catalogue typos and opens a typed category without model calls', 
     'Products catogary',
     'catalogue',
     'Please show me your catalog',
-    'show all products',
     '/categories',
   ]) {
     const menu = await send(text)
@@ -271,6 +270,7 @@ it('recognizes catalogue typos and opens a typed category without model calls', 
       true,
     )
   }
+  expect((await send('show all products')).view).toBe('product')
   expect((await send('T-shirts')).text).toContain('Oversized T-shirt')
   expect(modelRequests).toHaveLength(callsBefore)
 })
@@ -537,18 +537,18 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   }
   const { token } = await ok('whatsapp', { ...cfg, rotate: true, pair: true })
   const { bridge } = await import('../server/whatsapp.js')
-  const pairUntil = (await store(key, (s) => s.settings.wa, false)).pairUntil
+  const { pairUntil, resetId } = await store(key, (s) => s.settings.wa, false)
   expect(pairUntil - Date.now()).toBeGreaterThan(9 * 60 * 1000)
   expect(pairUntil - Date.now()).toBeLessThanOrEqual(10 * 60 * 1000)
   const qr = 'data:image/png;base64,AA=='
-  await bridge(key, token, { op: 'status', state: 'Scan QR', qr })
+  await bridge(key, token, { op: 'status', resetId, state: 'Scan QR', qr })
   expect((await store(key, (s) => s.settings.wa, false)).qr).toBe(qr)
   await store(key, (s) => {
     s.settings.wa.state = 'Connected'
     s.settings.wa.seen = Date.now()
     s.settings.wa.qr = qr
   })
-  await bridge(key, token, { op: 'status', state: 'Connected' })
+  await bridge(key, token, { op: 'status', resetId, state: 'Connected' })
   const connected = await store(key, (s) => s.settings.wa, false)
   expect(connected.state).toBe('Connected')
   expect(connected.qr).toBeNull()
@@ -561,7 +561,7 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
       stock: 3,
     })),
   })
-  const input = { bot, from, text: 'menu', id: 'first' }
+  const input = { resetId, bot, from, text: 'menu', id: 'first' }
   const authWarnings = vi.spyOn(console, 'warn').mockImplementation(() => {})
   await expect(bridge(key, 'wrong', input)).rejects.toThrow()
   await expect(
@@ -579,14 +579,15 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   expect((await bridge(key, token, input)).replies).toHaveLength(0)
   const choice = menu.buttons.find((b) => b.text === 'View cart')!.id
   expect(
-    (await bridge(key, token, { bot, from, id: 'second', choice })).replies![0].text,
+    (await bridge(key, token, { resetId, bot, from, id: 'second', choice })).replies![0].text,
   ).toContain('empty')
-  await bridge(key, token, { bot, from, text: 'menu', id: 'third' })
+  await bridge(key, token, { resetId, bot, from, text: 'menu', id: 'third' })
   expect(
-    (await bridge(key, token, { bot, from, text: 'show me my cart', id: 'fourth' })).replies![0]
-      .text,
+    (await bridge(key, token, { resetId, bot, from, text: 'show me my cart', id: 'fourth' }))
+      .replies![0].text,
   ).toContain('empty')
   const firstPage = await bridge(key, token, {
+    resetId,
     bot,
     from,
     text: 'New arrivals',
@@ -596,6 +597,7 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   expect(
     (
       await bridge(key, token, {
+        resetId,
         bot,
         from,
         text: 'Show me more',
@@ -604,6 +606,7 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
     ).replies![0].text,
   ).toContain('Products · 2 /')
   const secondPage = await bridge(key, token, {
+    resetId,
     bot,
     from,
     text: 'Previous',
@@ -612,6 +615,7 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   expect(secondPage.replies![0].text).toContain('Products · 1 /')
   const productChoice = secondPage.replies![0].buttons.find((b) => b.text.startsWith('1. '))!
   const product = await bridge(key, token, {
+    resetId,
     bot,
     from,
     choice: productChoice.id,
@@ -620,6 +624,7 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   expect(product.replies![0].text).toContain('WhatsApp menu test')
   const addButton = product.replies![0].buttons.find((b) => b.text === 'Add to cart')!
   const added = await bridge(key, token, {
+    resetId,
     bot,
     from,
     choice: addButton.id,
@@ -628,16 +633,18 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   expect(added.replies![0].text).toContain('WhatsApp menu test')
   expect(added.replies![0].text).toContain('× 1')
   const checkout = await bridge(key, token, {
+    resetId,
     bot,
     from,
     text: 'Checkout',
     id: 'tenth',
   })
   expect(checkout.replies![0].text).toContain('name')
-  await bridge(key, token, { bot, from, text: 'Ana Smith', id: 'eleventh' })
-  await bridge(key, token, { bot, from, text: '0771234567', id: 'twelfth' })
-  await bridge(key, token, { bot, from, text: '12 Main Road', id: 'thirteenth' })
+  await bridge(key, token, { resetId, bot, from, text: 'Ana Smith', id: 'eleventh' })
+  await bridge(key, token, { resetId, bot, from, text: '0771234567', id: 'twelfth' })
+  await bridge(key, token, { resetId, bot, from, text: '12 Main Road', id: 'thirteenth' })
   const payment = await bridge(key, token, {
+    resetId,
     bot,
     from,
     text: 'Cash on delivery',
@@ -645,6 +652,7 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   })
   const confirm = payment.replies![0].buttons.find((b) => b.text === 'Confirm order')!
   const placed = await bridge(key, token, {
+    resetId,
     bot,
     from,
     choice: confirm.id,
@@ -688,6 +696,7 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
     return order
   })
   const status = await bridge(key, token, {
+    resetId,
     bot,
     from,
     text: 'Where is my order?',
@@ -700,6 +709,7 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   expect(status.replies![0].text).toContain('Status: Pending')
   const olderOrder = status.replies![0].buttons.find((b) => b.text === 'RL-OLDER1')!
   const olderStatus = await bridge(key, token, {
+    resetId,
     bot,
     from,
     choice: olderOrder.id,
@@ -709,6 +719,7 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   expect(olderStatus.replies![0].text).toContain('Payment: Paid')
   expect(olderStatus.replies![0].text).toContain('Status: Delivered')
   const privateStatus = await bridge(key, token, {
+    resetId,
     bot,
     from,
     text: 'Order status RL-PRIVATE1',
@@ -717,6 +728,13 @@ it('scopes WhatsApp choices, blocks unapproved numbers and ignores replays', asy
   expect(privateStatus.replies![0].text).not.toContain('Private customer item')
   expect(privateStatus.replies![0].text).not.toContain('RL-PRIVATE1')
   expect(waOrder.ref).toMatch(/^RL-/)
+  await ok('whatsapp', { revoke: true })
+  await bridge(key, token, { op: 'status', resetId, state: 'Connected' })
+  const revoked = await bridge(key, token, { op: 'status' })
+  expect(revoked.allowed).toEqual([])
+  expect(revoked.resetId).not.toBe(resetId)
+  await ok('whatsapp', { ...cfg, pair: true })
+  await expect(bridge(key, token, input)).rejects.toThrow()
   await ok('whatsapp', { ...cfg, blocked: [from] })
   await expect(bridge(key, token, input)).rejects.toThrow()
 })

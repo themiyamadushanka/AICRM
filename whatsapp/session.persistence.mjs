@@ -57,3 +57,54 @@ test('only enables QR pairing when there is no restorable session identity', () 
     true,
   )
 })
+test('a fresh pairing clears old credentials exactly once', async () => {
+  const { resetLocal } = await import('./session.mjs')
+  const root = await mkdtemp(join(tmpdir(), 'relay-reset-'))
+  const dir = sessionDirectory('store', '+12025550100', root)
+  try {
+    await resetLocal(dir, 'one')
+    const auth = await useMultiFileAuthState(dir)
+    auth.state.creds.registered = true
+    await auth.saveCreds()
+    await resetLocal(dir, 'one')
+    assert.equal((await useMultiFileAuthState(dir)).state.creds.registered, true)
+    await resetLocal(dir, 'two')
+    assert.equal((await useMultiFileAuthState(dir)).state.creds.registered, false)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('encrypted cloud session survives restart until a new pairing is requested', async (t) => {
+  const { azureAuth } = await import('./azure-auth.mjs')
+  const blobs = new Map()
+  t.mock.method(globalThis, 'fetch', async (url, { method, body }) => {
+    if (method === 'PUT') blobs.set(url, body)
+    else if (!blobs.has(url))
+      return new Response(null, { status: 404, headers: { 'x-ms-error-code': 'BlobNotFound' } })
+    else if (method === 'DELETE') blobs.delete(url)
+    return new Response(method === 'GET' ? blobs.get(url) : null)
+  })
+  const load = (id) =>
+    azureAuth(
+      'store',
+      '+12025550100',
+      'unused',
+      {
+        AZURE_STORAGE_ACCOUNT: 'example',
+        AZURE_STORAGE_CONTAINER: 'test',
+        AZURE_STORAGE_SAS_TOKEN: 'test',
+        WA_STORAGE_ENCRYPTION_KEY: 'aa'.repeat(32),
+      },
+      undefined,
+      id,
+    )
+  const first = await load('one')
+  first.state.creds.registered = true
+  await first.saveCreds()
+  await first.state.keys.set({ 'pre-key': { 1: Buffer.from([1]) } })
+  assert.equal((await load('one')).state.creds.registered, true)
+  const next = await load('two')
+  assert.equal(next.state.creds.registered, false)
+  assert.equal((await next.state.keys.get('pre-key', ['1']))['1'], null)
+})
